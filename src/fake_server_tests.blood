@@ -1,0 +1,247 @@
+/// What the client does when a server, or someone in between, does not follow the rules.
+namespace sshtunnel
+
+@derive(Copy, Eq, Show)
+priv enum Lie { Nothing, WrongSignature, ZeroPoint, WrongGuess, Silent, NotSsh, TooOld, Disconnects, NewKeyLater, SendsTooMuch, Vanishes, SaysGoodbyeFirst, ReadsLate }
+
+/// Answers one client like a server would, except for `lie`.
+priv fn play(move fd: std.os.Fd, lie: Lie) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let s = start(move fd, 2000000000)?
+    defer s.close()
+    if lie == .Silent { for _ in 0..2 { let _ = s.read_version()? } }
+    s.packets.out.push_str(match lie { .NotSsh => "HTTP/1.1 400 Bad Request\r\n".repeat(700), .TooOld => "SSH-1.5-old\r\n", _ => "Welcome!\r\nSSH-2.0-fake\r\n" })
+    let version = s.read_version()?
+    if lie == .Disconnects {
+        let bye = std.bytes.Bytes.new()
+        bye.push_bytes([DISCONNECT, 0, 0, 0, 2])
+        push_text(mut bye, "too\x07busy")
+        push_text(mut bye, "")
+        s.packets.push(bye.view_of())?
+    }
+    let key = read_user_key(testdata("ed25519")?, "")?
+    let id = s.play_exchange(version, key, [], lie)?
+    if lie == .NewKeyLater {
+        let other = std.crypto.ed25519_public([9; 32])
+        let public = std.bytes.Bytes.new()
+        push_text(mut public, "ssh-ed25519")
+        push_sized(mut public, other)
+        let _ = s.read()?
+        let _ = s.play_exchange(version, UserKey { public: public.into_vec(), seed: [9; 32] }, id, lie)?
+    } else {
+        // Accepts any login.
+        let _ = s.read()?
+        s.packets.push([SERVICE_ACCEPT])?
+        let _ = s.read()?
+        s.packets.push([AUTH_SUCCESS])?
+        if lie == .SendsTooMuch || lie == .SaysGoodbyeFirst || lie == .ReadsLate { s.play_connection(lie)? }
+        if lie == .Vanishes { s.flush()?; std.sys.Clock.sleep(std.time.millis(2000)) }
+    }
+    // Stays until the client leaves.
+    let _ = s.read()?
+}
+
+/// The server's side of `exchange`. Returns the connection's name.
+priv fn Session.play_exchange(mut s: Session, version: str, key: UserKey, id: Vec<u8>, lie: Lie) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ours = server_offer(if lie == .WrongGuess { "x,curve25519-sha256" } else { "curve25519-sha256" }, "ssh-ed25519", CIPHER, if lie == .WrongGuess { 1 } else { 0 })
+    s.packets.push(ours)?
+    if lie == .WrongGuess { s.packets.push([ECDH_REPLY, 1, 2, 3])? }
+    let theirs = s.expect(KEXINIT)?
+    let r = Reader { data: s.expect(ECDH_INIT)?, at: 1 }
+    let their_point = r.bytes()?
+    let point: [u8; 32] = if lie == .ZeroPoint { [0; 32] } else { std.crypto.x25519_public([5; 32]) }
+    let shared = std.crypto.x25519([5; 32], array32(their_point))
+    let all = std.bytes.Bytes.new()
+    push_text(mut all, version)
+    push_text(mut all, "SSH-2.0-fake")
+    for part in [theirs, ours, key.public.clone(), their_point, std.slice.to_vec(point)] { push_sized(mut all, part) }
+    push_big(mut all, shared)
+    let hash = std.crypto.sha256(all.view_of())
+    let reply = std.bytes.Bytes.new()
+    reply.push_byte(ECDH_REPLY)
+    push_sized(mut reply, key.public)
+    push_sized(mut reply, point)
+    push_sized(mut reply, key.sign(if lie == .WrongSignature { [0; 32] } else { hash }))
+    s.packets.push(reply.view_of())?
+    s.packets.push([NEWKEYS])?
+    let name = if id.is_empty() { std.slice.to_vec(hash) } else { id.clone() }
+    s.packets.seal = .Some(cipher(derive(shared, hash, 'D', name))?)
+    let _ = std.slice.copy_bytes(mut s.packets.seal_nonce, derive(shared, hash, 'B', name)[0..12])
+    let _ = s.expect(NEWKEYS)?
+    s.packets.open = .Some(cipher(derive(shared, hash, 'C', name))?)
+    let _ = std.slice.copy_bytes(mut s.packets.open_nonce, derive(shared, hash, 'A', name)[0..12])
+    name
+}
+
+/// More than the sockets on this computer can take.
+const LARGE: u64 = 16777216
+
+/// Accepts one connection through the tunnel.
+priv fn Session.play_connection(mut s: Session, lie: Lie) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = s.expect(OPEN)?
+    let yes = to_channel(OPEN_CONFIRM, 0)
+    for n in [5u32, LARGE.to_u32(), MAX_DATA.to_u32()] { yes.push_u32_be(n) }
+    s.packets.push(yes.view_of())?
+    if lie == .SendsTooMuch {
+        let data = to_channel(DATA, 0)
+        push_sized(mut data, std.bytes.Bytes.zeroed(MAX_DATA).view_of())
+        // The sockets on this computer can take several megabytes, which the client then allows again.
+        for _ in 0..WINDOW * 8 / MAX_DATA { s.packets.push(data.view_of())? }
+        // Until the client leaves, which makes this fail.
+        loop { let _ = s.read()? }
+    }
+    if lie == .ReadsLate {
+        s.flush()?
+        std.sys.Clock.sleep(std.time.millis(500))
+        // The client gets no message meanwhile that could wake it up.
+        let got: u64 = 0
+        while got < LARGE {
+            let r = Reader { data: s.expect(DATA)?, at: 5 }
+            got += r.bytes()?.len()
+        }
+        s.packets.push(to_channel(CLOSE, 0).view_of())?
+        let _ = s.read()?
+        return
+    }
+    let question = std.bytes.Bytes.new()
+    question.push_byte(GLOBAL_REQUEST)
+    push_text(mut question, "hostkeys")
+    question.push_byte(1)
+    s.packets.push(question.view_of())?
+    let _ = s.expect(REQUEST_FAILURE)?
+    // The other direction still works after this.
+    s.packets.push(to_channel(EOF, 0).view_of())?
+    let r = Reader { data: s.expect(DATA)?, at: 5 }
+    if r.text()? != "late" { return }
+    s.packets.push(to_channel(CLOSE, 0).view_of())?
+    let _ = s.expect(CLOSE)?
+}
+
+/// Calls `client` with the settings for a fake server that lies like this.
+@inline
+priv fn against<T: std.Portable>(lie: Lie, client: |Config| -> T) -> T
+    needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), 0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let config = Config { host: "127.0.0.1", port, user: "me", to_host: "", to_port: 0, known_hosts: "[127.0.0.1]:${port} ${testdata("ed25519.pub")?}", password: .Some("x"), timeout_ms: 1000 }
+    scope {
+        let working = fork { client(config) }
+        let played: Option<()> = try { play(std.sys.Net.accept(listener)?, lie)? }
+        // It fails when the client leaves, as it should.
+        let _ = played
+        working.join_ok()
+    }
+}
+
+/// How logging in ends. `None` means that it worked.
+priv fn outcome(lie: Lie) -> Option<Error>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    against(lie) { config => log_in(config) }?
+}
+
+/// Why logging in fails, if it does.
+fn log_in(config: Config) -> Option<Error> needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let s = connect(config)?
+        defer s.close()
+        s.login(config)?
+        .None
+    } catch { e => .Some(e) }
+}
+
+test "an honest server is accepted, even if it guesses wrong or says hello first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert outcome(.Nothing)? == .None
+        assert outcome(.WrongGuess)? == .None
+    }
+}
+
+test "a server that cannot prove who it is gets nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert outcome(.WrongSignature)? == .Some(.Protocol("The server could not prove who it is."))
+        assert outcome(.ZeroPoint)? == .Some(.Protocol("The server's key is not safe to use."))
+        assert outcome(.NewKeyLater)? == .Some(.Protocol("The server changed its key."))
+    }
+}
+
+test "a server that is silent, old, or something else is refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert outcome(.Silent)? == .Some(.Io("The SSH server did not answer in time."))
+        assert outcome(.NotSsh)? == .Some(.Protocol("This is not an SSH server."))
+        assert outcome(.TooOld)? == .Some(.Protocol("This SSH server is too old."))
+        assert outcome(.Disconnects)? == .Some(.Io("The SSH server ended the connection: too busy"))
+    }
+}
+
+/// Listens until the other side is done, and then speaks.
+priv fn listen_then_speak(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = dial_local(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 65536)? > 0 {}
+    std.sys.Net.send(fd, std.bytes.of_str("late"))?
+    while std.sys.Net.recv_upto(fd, mut got, 65536)? > 0 {}
+    true
+}
+
+/// Connects, and never reads.
+priv fn ignore_all(port: u16) -> bool needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = dial_local(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Clock.sleep(std.time.millis(1000))
+    true
+}
+
+/// What went wrong with a tunnel that was used, if anything did.
+priv fn problem(done: Result<Finished<bool>, Error>) -> Option<str> {
+    match done {
+        .Ok(f) => if f.problem is .None && !f.value { .Some("The connection broke.") } else { f.problem.clone() }
+        .Err(e) => .Some(e.message())
+    }
+}
+
+priv fn listen_through(config: Config) -> Option<str>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    problem(try with(config) { port => listen_then_speak(port) ?? false })
+}
+
+priv fn ignore_through(config: Config) -> Option<str>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    problem(try with(config) { port => ignore_all(port) ?? false })
+}
+
+/// Sends `LARGE` bytes, and waits until the other side closes.
+priv fn send_large(port: u16) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = dial_local(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.Bytes.zeroed(LARGE).view_of())?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 65536)? > 0 {}
+    true
+}
+
+priv fn send_through(config: Config) -> Option<str>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    problem(try with(config) { port => send_large(port) ?? false })
+}
+
+test "sending goes on as soon as a slow server reads again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The tunnel wakes up by itself only after 20 seconds, and the server waits for 2.
+        assert against(.ReadsLate) { config => send_through(Config { timeout_ms: 20000, ..config.clone() }) }? == .None
+    }
+}
+
+test "each side can stop speaking first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { assert against(.SaysGoodbyeFirst) { config => listen_through(config) }? == .None }
+}
+
+test "a server that sends too much or vanishes ends the tunnel" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let flooded = against(.SendsTooMuch) { config => ignore_through(config) }?
+        assert flooded == .Some("The server sent more than it may.")
+        let vanished = against(.Vanishes) { config => listen_through(Config { timeout_ms: 200, ..config.clone() }) }?
+        assert vanished == .Some("The SSH server stopped answering.")
+    }
+}

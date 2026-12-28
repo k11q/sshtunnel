@@ -1,0 +1,27 @@
+namespace sshtunnel
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The settings cannot be used.
+    Config(str)
+    /// `known_hosts` does not have this server. Let the user compare `fingerprint` before you add
+    /// `line` to it.
+    UnknownServer { name: str, fingerprint: str, line: str }
+    /// `known_hosts` has other keys for this server, or says that this one was stolen. Someone may
+    /// be in between.
+    WrongServer { name: str, fingerprint: str }
+    /// The server did not accept the login.
+    Auth(str)
+    Io(str)
+    /// The server sent something that does not follow the protocol.
+    Protocol(str)
+}
+
+/// A text for users.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Config(m) | .Auth(m) | .Io(m) | .Protocol(m) => m.clone()
+        .UnknownServer { name, fingerprint, .. } => "The SSH server ${name} is not known yet. Its key is ${fingerprint}. Connect to it once with ssh in a terminal to accept it."
+        .WrongServer { name, fingerprint } => "The SSH server ${name} has a different key than before: ${fingerprint}. Someone may be reading along, so nothing was sent."
+    }
+}

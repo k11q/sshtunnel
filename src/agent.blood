@@ -1,0 +1,54 @@
+/// Asks `ssh-agent` for keys and signatures (draft-miller-ssh-agent).
+namespace sshtunnel
+
+const AGENT_LIST: u8 = 11
+const AGENT_KEYS: u8 = 12
+const AGENT_SIGN: u8 = 13
+const AGENT_SIGNATURE: u8 = 14
+/// Makes RSA keys sign with SHA-512. Other keys ignore it.
+const AGENT_SHA512: u32 = 4
+
+fn agent_keys(path: str) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Unix } fails { Error } {
+    let r = ask_agent(path, [AGENT_LIST], AGENT_KEYS)?
+    let out: Vec<Vec<u8>> = []
+    for _ in 0..r.number()? {
+        out.push(r.bytes()?)
+        let _ = r.bytes()?
+    }
+    out
+}
+
+fn agent_sign(path: str, key: [u8], message: [u8]) -> Vec<u8> needs { std.sys.Net, std.sys.Unix } fails { Error } {
+    let ask = std.bytes.Bytes.new()
+    ask.push_byte(AGENT_SIGN)
+    push_sized(mut ask, key)
+    push_sized(mut ask, message)
+    ask.push_u32_be(AGENT_SHA512)
+    let r = ask_agent(path, ask.view_of(), AGENT_SIGNATURE)?
+    r.bytes()?
+}
+
+priv fn no_help() -> Error { .Auth("The ssh-agent did not help.") }
+
+/// The answer, after its kind. Waits as long as the user needs to agree.
+priv fn ask_agent(path: str, message: [u8], kind: u8) -> Reader needs { std.sys.Net, std.sys.Unix } fails { Error } {
+    try {
+        let fd = std.sys.Unix.connect(path)?
+        defer std.sys.Net.close_quiet(move fd)
+        let out = std.bytes.Bytes.new()
+        push_sized(mut out, message)
+        std.sys.Net.send(fd, out.view_of())?
+        let input = std.bytes.Bytes.new()
+        let need: u64 = 4
+        while input.len() < need {
+            if std.sys.Net.recv_upto(fd, mut input, 65536)? == 0 { fail no_help() }
+            if need == 4 && input.len() >= 4 {
+                need = 4 + std.bytes.load_u32_be(input.view_of(), 0).to_u64()
+                if need > MAX_PACKET { fail no_help() }
+            }
+        }
+        let r = Reader { data: input.into_vec(), at: 4 }
+        if r.byte()? != kind { fail no_help() }
+        r
+    } catch { _ => fail no_help() }
+}

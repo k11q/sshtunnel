@@ -1,0 +1,202 @@
+/// Tests against a real OpenSSH server. `check.sh` starts it; without it these are skipped.
+namespace sshtunnel
+
+/// Settings for the test server, whose `known_hosts` lines are those that start with `kind`. None of
+/// the ways to log in is set.
+priv fn server(kind: str) -> Option<Config> needs { std.sys.Env, std.sys.Fs, std.r#test.Asserts } fails { std.sys.IoError } {
+    let .Some(port) = std.sys.Env.var("SSHTUNNEL_TEST_PORT") else { std.r#test.skip("no test server"); return .None }
+    let hosts = ""
+    for file in ["ed25519", "ecdsa", "rsa"] { if file.starts_with(kind) { hosts.push("[127.0.0.1]:${port} ${testdata("${file}.pub")?}") } }
+    .Some(Config { host: "127.0.0.1", port: (port.parse_u64() ?? 0).to_u16(), user: "me", to_host: "127.0.0.1", to_port: 7, known_hosts: hosts })
+}
+
+test "every kind of server key is checked" {
+    provide { std.sys.Host } {
+        for kind in ["ed25519", "ecdsa", "rsa"] {
+            let .Some(config) = server(kind)? else { return }
+            config.password = .Some("secret")
+            assert log_in(config) == .None
+            let name = server_name(config.host, config.port)
+            config.known_hosts = ""
+            let unknown = log_in(config)
+            assert unknown is .Some(.UnknownServer { .. })
+            if unknown is .Some(.UnknownServer { line, .. }) { assert log_in(Config { known_hosts: line, ..config.clone() }) == .None }
+            // Another key of the right kind.
+            config.known_hosts = "${name} ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEqCcO5IHF6zen0bFFWs3OdoCsvEsNgGqry9c35W67Er"
+            assert log_in(config) is .Some(.WrongServer { .. })
+        }
+    }
+}
+
+test "every way to log in works" {
+    provide { std.sys.Host } {
+        let .Some(config) = server("ed25519")? else { return }
+        let key_file = Config { key_files: ["testdata/missing", "testdata/locked", "testdata/ed25519"], ..config.clone() }
+        assert log_in(key_file) == .None
+        assert log_in(Config { password: .Some("secret"), ..config.clone() }) == .None
+        // The agent has an ECDSA key that the server does not know, and an RSA key that it does.
+        assert log_in(Config { agent: std.sys.Env.var("SSHTUNNEL_TEST_AGENT"), ..config.clone() }) == .None
+        // Without a running agent, the next way is used.
+        assert log_in(Config { agent: .Some("/missing"), password: .Some("secret"), ..config.clone() }) == .None
+    }
+}
+
+test "a refused login says what was tried" {
+    provide { std.sys.Host } {
+        let .Some(config) = server("ed25519")? else { return }
+        assert log_in(Config { password: .Some("wrong"), ..config.clone() }) == .Some(.Auth("The SSH server did not accept the password of me."))
+        assert log_in(config) == .Some(.Auth("There is no key to log in to the SSH server with."))
+        assert log_in(Config { key_files: ["testdata/locked"], ..config.clone() }) == .Some(.Auth("There is no key to log in to the SSH server with. testdata/locked has a passphrase. Unlock it with ssh-add first."))
+        assert log_in(Config { user: "other", key_files: ["testdata/ed25519"], ..config.clone() }) == .Some(.Auth("The SSH server did not accept any of the 1 keys tried for other."))
+    }
+}
+
+fn dial_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), port), .None)?
+}
+
+/// Sends `size` bytes to the echo server through `port`, says that this is all, and returns whether
+/// the same came back, and nothing else.
+priv fn echo(port: u16, size: u64, seed: u8) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    let sent = std.bytes.Bytes.with_capacity(size)
+    for i in 0..size { sent.push_byte(((i * 31 + i / 251 + seed.to_u64()) % 256).to_u8()) }
+    let same: Option<bool> = try {
+        let fd = dial_local(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        scope {
+            let sending = fork { send_all(fd, sent) }
+            let got = std.bytes.Bytes.with_capacity(size)
+            let more = true
+            while more { more = (std.sys.Net.recv_upto(fd, mut got, 65536) ?? 0) > 0 }
+            sending.join_ok()
+            got.view_of() == sent.view_of()
+        }
+    }
+    same ?? false
+}
+
+priv fn send_all(fd: std.os.Fd, data: std.bytes.Bytes) needs { std.sys.Net } {
+    std.sys.Net.send(fd, data.view_of()) ?? ()
+    std.sys.Net.shutdown_write(fd) ?? ()
+}
+
+test "data comes back unchanged, on many connections at once, while keys change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(config) = server("ed25519")? else { return }
+        config.password = .Some("secret")
+        let done = with(config) { port => echo_many(port) }?
+        if done.problem is .Some(message) { std.r#test.fail_msg(message) }
+        assert done.value
+    }
+}
+
+priv fn echo_many(port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } {
+    for size in [0u64, 1, 32768, 100000] { if !echo(port, size, 0) { return false } }
+    scope {
+        // The server wants new keys after every 4 MB.
+        let a = fork { echo(port, 20000000, 1) }
+        let b = fork { echo(port, 9000000, 2) }
+        let c = fork { echo(port, 10, 3) }
+        [a.join_ok(), b.join_ok(), c.join_ok()] == [true; 3]
+    }
+}
+
+test "a slow reader does not hold up others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(config) = server("ed25519")? else { return }
+        config.password = .Some("secret")
+        let done = with(config) { port => echo_beside_slow(port) ?? false }?
+        if done.problem is .Some(message) { std.r#test.fail_msg(message) }
+        assert done.value
+    }
+}
+
+priv fn echo_beside_slow(port: u16) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let slow = dial_local(port)?
+    defer std.sys.Net.close_quiet(move slow)
+    std.sys.Net.set_nonblocking(slow, true)?
+    // More than fits on the way, and nobody reads what comes back.
+    let block = std.bytes.Bytes.zeroed(65536)
+    for _ in 0..200 { let _ = std.sys.Net.send_from(slow, block, 0) ?? 0 }
+    echo(port, 100000, 4)
+}
+
+test "why the other end cannot be reached is told" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(config) = server("ed25519")? else { return }
+        config.password = .Some("secret")
+        config.to_port = 9
+        let done = with(config) { port => talk(port) ?? 0 }?
+        assert done.problem == .Some("The SSH server could not connect to 127.0.0.1:9: Connection refused")
+        assert done.value == 0
+    }
+}
+
+/// Says something, and returns how much came back at first.
+priv fn talk(port: u16) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = dial_local(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str("bye"))?
+    let got = std.bytes.Bytes.new()
+    std.sys.Net.recv_upto(fd, mut got, 10)?
+}
+
+test "a local program that leaves early ends only its own connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(config) = server("ed25519")? else { return }
+        config.password = .Some("secret")
+        let done = with(config) { port =>
+            for _ in 0..20 { let _ = talk(port) ?? 0 }
+            echo(port, 100000, 5)
+        }?
+        if done.problem is .Some(message) { std.r#test.fail_msg(message) }
+        assert done.value
+    }
+}
+
+test "a tunnel that is quiet for long still works" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(config) = server("ed25519")? else { return }
+        config.key_files = ["testdata/ed25519"]
+        config.timeout_ms = 500
+        let done = with(config) { port => echo_after_silence(port) }?
+        if done.problem is .Some(message) { std.r#test.fail_msg(message) }
+        assert done.value
+    }
+}
+
+test "all data arrives when only one side speaks" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(config) = server("ed25519")? else { return }
+        config.key_files = ["testdata/ed25519"]
+        // It sends 20 MB.
+        config.to_port = 8
+        let done = with(config) { port => download(port) ?? (0, true) }?
+        if done.problem is .Some(message) { std.r#test.fail_msg(message) }
+        assert done.value == (20000000, false)
+    }
+}
+
+/// How much comes from `port` for a reader that starts late, and whether it had to wait long.
+priv fn download(port: u16) -> (u64, bool) needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = dial_local(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Clock.sleep(std.time.millis(500))
+    let start = std.sys.Clock.now()
+    let got = std.bytes.Bytes.new()
+    let size: u64 = 0
+    loop {
+        got.clear()
+        let n = std.sys.Net.recv_upto(fd, mut got, 65536)?
+        if n == 0 { break }
+        size += n
+    }
+    // The poller wakes up after 10 seconds even if it forgot to watch something.
+    (size, std.sys.Clock.now() - start > 8000000000)
+}
+
+/// Several questions from the client go by first.
+priv fn echo_after_silence(port: u16) -> bool needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(3500))
+    echo(port, 10, 6)
+}

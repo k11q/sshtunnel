@@ -1,0 +1,73 @@
+/// Turns messages into encrypted packets and back (RFC 4253, section 6, and RFC 5647).
+namespace sshtunnel
+
+/// As much as OpenSSH accepts.
+const MAX_PACKET: u64 = 262144
+const TAG: u64 = 16
+
+fn cipher(key: [u8]) -> std.crypto.AesGcmKey fails { Error } { try { std.crypto.AesGcmKey.new(key)? } catch { _ => fail damaged() } }
+
+priv fn damaged() -> Error { .Protocol("A packet was damaged or changed on the way.") }
+
+/// Every packet has the next nonce. Only the last 8 bytes count.
+priv fn next(mut nonce: [u8; 12]) -> [u8; 12] {
+    let out = nonce
+    let i: u64 = 12
+    while i > 4 {
+        i -= 1
+        nonce[i] = nonce[i].wrapping_add(1)
+        if nonce[i] != 0 { break }
+    }
+    out
+}
+
+/// Both directions of a connection. `out` waits to be sent, and `input` was received.
+struct Packets {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// AES-256-GCM for each direction, once there are keys.
+    seal: Option<std.crypto.AesGcmKey> = .None
+    seal_nonce: [u8; 12] = [0; 12]
+    open: Option<std.crypto.AesGcmKey> = .None
+    open_nonce: [u8; 12] = [0; 12]
+}
+
+fn Packets.push(mut p: Packets, message: [u8]) fails { Error } {
+    let sealed = p.seal is .Some(_)
+    // The length itself only counts for the block size without encryption.
+    let start: u64 = if sealed { 1 } else { 5 }
+    let pad = 16 - (start + message.len) % 16
+    if pad < 4 { pad += 16 }
+    let len = std.bytes.Bytes.new()
+    len.push_u32_be((1 + message.len + pad).to_u32())
+    let body = std.bytes.Bytes.with_capacity(1 + message.len + pad)
+    body.push_byte(pad.to_u8())
+    body.push_bytes(message)
+    body.resize(1 + message.len + pad, 0)
+    p.out.push_bytes(len.view_of())
+    if p.seal is .Some(key) {
+        let nonce = next(mut p.seal_nonce)
+        try { key.seal(nonce, len.view_of(), body.view_of(), mut p.out)? } catch { _ => fail damaged() }
+    } else { p.out.push_bytes(body.view_of()) }
+    // It may hold a password.
+    body.zeroize()
+}
+
+/// The next whole message, if it has arrived.
+fn Packets.pop(mut p: Packets) -> Option<Vec<u8>> fails { Error } {
+    if p.input.len() < 4 { return .None }
+    let head = std.slice.to_vec(p.input.view_range(0, 4))
+    let len = std.bytes.load_u32_be(head, 0).to_u64()
+    if len < 6 || len > MAX_PACKET { fail Error.Protocol("A packet has a wrong length.") }
+    let end = 4 + len + if p.open is .Some(_) { TAG } else { 0 }
+    if p.input.len() < end { return .None }
+    let body = std.bytes.Bytes.new()
+    if p.open is .Some(key) {
+        let nonce = next(mut p.open_nonce)
+        try { key.open(nonce, head, p.input.view_range(4, end), mut body)? } catch { _ => fail damaged() }
+    } else { body.push_bytes(p.input.view_range(4, end)) }
+    p.input.consume(end)
+    let pad = body.byte(0).to_u64()
+    if pad < 4 || pad + 2 > len { fail Error.Protocol("A packet has wrong padding.") }
+    .Some(std.slice.to_vec(body.view_range(1, len - pad)))
+}

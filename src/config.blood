@@ -1,0 +1,45 @@
+namespace sshtunnel
+
+/// Which SSH server to use, and where the tunnel leads.
+@derive(Eq) pub struct Config {
+    pub host: str
+    pub port: u16 = 22
+    pub user: str
+    /// The other end of the tunnel, as the SSH server calls it.
+    pub to_host: str
+    pub to_port: u16
+    /// The text of a `known_hosts` file. Other servers are refused.
+    pub known_hosts: str = ""
+    /// The socket of a running `ssh-agent`, whose keys are tried first.
+    pub agent: Option<str> = .None
+    /// Ed25519 key files without a passphrase. Missing files are skipped.
+    pub key_files: Vec<str> = []
+    /// Tried last.
+    pub password: Option<str> = .None
+    /// How long to wait for each answer while connecting. Later, after this much silence, the server is
+    /// asked whether it is still there.
+    pub timeout_ms: u64 = 10000
+}
+
+/// Uses the agent, key and known servers that `ssh` uses for this person. It does not read
+/// `~/.ssh/config`.
+pub fn Config.for_user(user: str, host: str, port: u16, to_host: str, to_port: u16) -> Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let .Some(home) = std.sys.Env.var("HOME") else { fail Error.Config("There is no home folder.") }
+    Config {
+        host: host.clone()
+        port
+        user: user.clone()
+        to_host: to_host.clone()
+        to_port
+        known_hosts: read_file("${home}/.ssh/known_hosts")? ?? ""
+        agent: std.sys.Env.var("SSH_AUTH_SOCK")
+        key_files: ["${home}/.ssh/id_ed25519"]
+    }
+}
+
+/// The text of a file, or `None` if it does not exist.
+fn read_file(path: str) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) } catch {
+        e => if e.kind is .NotFound { .None } else { fail Error.Config("${path} could not be read.") }
+    }
+}

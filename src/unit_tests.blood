@@ -1,0 +1,231 @@
+/// Tests without a network.
+namespace sshtunnel
+
+priv fn bytes(text: str) -> Vec<u8> { std.slice.to_vec(std.bytes.of_str(text)) }
+
+fn testdata(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read("testdata/${name}")?) }
+
+/// The key in a `.pub` file.
+fn public_key(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = testdata("${name}.pub")?
+    let words: Vec<str> = [w.clone() for w in text.split(" ")]
+    base64(words[1]) ?? []
+}
+
+test "big numbers are written and read" {
+    // The examples in RFC 4251.
+    for (number, written) in [
+        ("", "00000000")
+        ("0000", "00000000")
+        ("09a378f9b2e332a7", "0000000809a378f9b2e332a7")
+        ("80", "000000020080")
+        ("0001", "0000000101")
+    ] {
+        let out = std.bytes.Bytes.new()
+        push_big(mut out, std.enc.hex_decode_vec(number)?)
+        assert std.enc.hex_str(out.view_of()) == written
+    }
+    let r = Reader { data: [0, 0, 0, 2, 0, 0x80, 0, 0, 0, 1, 0x80] }
+    assert r.big()? == [0x80]
+    assert (try r.big()) is .Err(.Protocol(_))
+}
+
+test "a message that is cut never gives wrong values" {
+    let whole = std.bytes.Bytes.new()
+    push_text(mut whole, "a,b")
+    push_sized(mut whole, [1, 2])
+    for end in 0..whole.len() {
+        let r = Reader { data: std.slice.to_vec(whole.view_range(0, end)) }
+        let first = try r.names()
+        assert (first is .Ok(_)) == (end >= 7)
+        if first is .Ok(names) { assert names == ["a", "b"] && (try r.bytes()) is .Err(.Protocol(_)) }
+    }
+}
+
+test "packets have the right shape and survive the trip" {
+    for locked in [false, true] {
+        let p = Packets {}
+        if locked { p.seal = .Some(cipher([7; 32])?); p.open = .Some(cipher([7; 32])?) }
+        // The second byte from the end carries over.
+        p.seal_nonce = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 254]
+        p.open_nonce = p.seal_nonce
+        for len in 1..60 {
+            let message: Vec<u8> = Vec.filled(len, len.to_u8())
+            p.packets_round_trip(message, locked)?
+        }
+        assert p.seal_nonce[10..12] == [1, 57] || !locked
+    }
+}
+
+priv fn Packets.packets_round_trip(mut p: Packets, message: Vec<u8>, locked: bool) needs { std.r#test.Asserts } fails { Error } {
+    p.push(message)?
+    let len = std.bytes.load_u32_be(p.out.view_of(), 0).to_u64()
+    assert (if locked { len } else { len + 4 }) % 16 == 0
+    // Every part but the last byte is not enough.
+    p.input.push_bytes(p.out.view_range(0, p.out.len() - 1))
+    assert p.pop()? == .None
+    p.input.push_byte(p.out.byte(p.out.len() - 1))
+    p.out.clear()
+    assert p.pop()? == .Some(message.clone()) && p.input.is_empty()
+}
+
+test "a changed, repeated or badly made packet is refused" {
+    let p = Packets { seal: .Some(cipher([7; 32])?) }
+    p.push([1, 2, 3])?
+    // The length is protected too, but changing it may only mean waiting for more.
+    for i in 4..p.out.len() {
+        let other = Packets { open: .Some(cipher([7; 32])?) }
+        other.input.push_bytes(p.out.view_of())
+        other.input.set(i, p.out.byte(i) ^ 1)
+        assert (try other.pop()) is .Err(.Protocol(_))
+    }
+    let twice = Packets { open: .Some(cipher([7; 32])?) }
+    for _ in 0..2 { twice.input.push_bytes(p.out.view_of()) }
+    assert twice.pop()? == .Some([1, 2, 3])
+    assert (try twice.pop()) is .Err(.Protocol(_))
+    for wrong in [[0u8, 0, 0, 5, 4, 1, 0, 0, 0, 0], [0, 4, 0, 1, 4, 1, 0, 0, 0, 0], [0, 0, 0, 6, 3, 1, 0, 0, 0, 0], [0, 0, 0, 6, 5, 1, 0, 0, 0, 0]] {
+        let clear = Packets {}
+        clear.input.push_bytes(wrong)
+        assert (try clear.pop()) is .Err(.Protocol(_))
+    }
+}
+
+test "known servers are found like ssh finds them" {
+    provide { std.sys.Host } {
+        let good = public_key("ed25519")?
+        let bad = public_key("ecdsa")?
+        let key = "ssh-ed25519 ${std.enc.base64_str(good, .Standard)}"
+        for (line, name, want) in [
+            ("db.example ${key}", "db.example", Trust.Trusted)
+            ("DB.example,10.0.0.1\t${key} a comment\r", "db.example", .Trusted)
+            ("db.example ${key}", "other", .Unknown)
+            ("db.example ${key}", "db.example.evil", .Unknown)
+            ("db.example ${key}", "[db.example]:2222", .Unknown)
+            ("*.example ${key}", "db.example", .Trusted)
+            ("d?.*p*e ${key}", "db.example", .Trusted)
+            ("d? ${key}", "d", .Unknown)
+            ("*.example,!db.* ${key}", "db.example", .Unknown)
+            ("# db.example ${key}", "db.example", .Unknown)
+            ("@revoked * ${key}", "db.example", .Wrong)
+            ("@cert-authority * ${key}", "db.example", .Unknown)
+            ("db.example ssh-ed25519", "db.example", .Unknown)
+            ("db.example ssh-ed25519 !!", "db.example", .Unknown)
+            ("|2|a|b ${key}", "db.example", .Unknown)
+        ] { assert trust(line, name, good) == want }
+        assert trust("db.example ${key}", "db.example", bad) == .Wrong
+        assert trust("db.example ${key}\n@revoked db.example ${key}", "db.example", good) == .Wrong
+        // One of several keys is enough.
+        let several = "db.example ecdsa-sha2-nistp256 ${std.enc.base64_str(bad, .Standard)}\ndb.example ${key}\n"
+        assert trust(several, "db.example", good) == .Trusted && trust(several, "db.example", bad) == .Trusted
+        assert known_kinds(several, "db.example") == ["ecdsa-sha2-nistp256", "ssh-ed25519"]
+    }
+}
+
+test "names that ssh-keygen has hidden are found" {
+    provide { std.sys.Host } {
+        let file = testdata("hashed")?
+        assert trust(file, server_name("DB.example", 22), public_key("ed25519")?) == .Trusted
+        assert trust(file, server_name("db.example", 2222), public_key("ecdsa")?) == .Trusted
+        assert trust(file, server_name("db.example", 2222), public_key("ed25519")?) == .Wrong
+        assert trust(file, server_name("db.example", 23), public_key("ecdsa")?) == .Unknown
+    }
+}
+
+test "the line for a new server makes it trusted" {
+    provide { std.sys.Host } {
+        for file in ["ed25519", "ecdsa", "rsa"] {
+            let line = known_line("[db.example]:2222", public_key(file)?)?
+            assert line == "[db.example]:2222 ${std.text.trim(testdata("${file}.pub")?)}"
+            assert trust(line, "[db.example]:2222", public_key(file)?) == .Trusted
+        }
+    }
+}
+
+test "fingerprints look like those of ssh" {
+    provide { std.sys.Host } {
+        assert "${fingerprint(public_key("ed25519")?)}\n${fingerprint(public_key("ecdsa")?)}\n${fingerprint(public_key("rsa")?)}\n" == testdata("fingerprints")?
+    }
+}
+
+test "signatures made by ssh-keygen are accepted, and no others" {
+    provide { std.sys.Host } {
+        for (file, name) in [("ed25519", "ssh-ed25519"), ("ecdsa", "ecdsa-sha2-nistp256"), ("rsa", "rsa-sha2-512")] {
+            let key = public_key(file)?
+            let (message, signature) = signed_hello(file)?
+            check_signature(name, key, message, signature)?
+            let other = message.clone()
+            other[0] ^= 1
+            assert (try check_signature(name, key, other, signature)) is .Err(.Protocol(_))
+            let changed = signature.clone()
+            changed[signature.len() - 1] ^= 1
+            assert (try check_signature(name, key, message, changed)) is .Err(.Protocol(_))
+            for wrong in ["ssh-rsa", "rsa-sha2-256", if name == "ssh-ed25519" { "ecdsa-sha2-nistp256" } else { "ssh-ed25519" }] {
+                assert (try check_signature(wrong, key, message, signature)) is .Err(.Protocol(_))
+            }
+        }
+    }
+}
+
+/// What `ssh-keygen -Y sign` signed, and its signature (PROTOCOL.sshsig in OpenSSH).
+priv fn signed_hello(name: str) -> (Vec<u8>, Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let lines = testdata("${name}.sig")?.replace("-----BEGIN SSH SIGNATURE-----", "").replace("-----END SSH SIGNATURE-----", "").replace("\n", "")
+    let r = Reader { data: base64(lines) ?? [], at: 10 }
+    for _ in 0..4 { let _ = r.bytes()? }
+    let message = std.bytes.Bytes.new()
+    message.push_str("SSHSIG")
+    push_text(mut message, "file")
+    push_text(mut message, "")
+    push_text(mut message, "sha512")
+    push_sized(mut message, std.crypto.sha512(std.bytes.of_str("hello")))
+    (message.into_vec(), r.bytes()?)
+}
+
+test "a private key signs for its public key" {
+    provide { std.sys.Host } {
+        let key = read_user_key(testdata("ed25519")?, "ed25519")?
+        assert key.public == public_key("ed25519")?
+        check_signature("ssh-ed25519", key.public, bytes("x"), key.sign(bytes("x")))?
+    }
+}
+
+test "a private key that cannot be used says why" {
+    provide { std.sys.Host } {
+        assert (try read_user_key(testdata("locked")?, "locked")) is .Err(.Config("locked has a passphrase. Unlock it with ssh-add first."))
+        let whole = testdata("ed25519")?
+        for text in ["", testdata("rsa")?, testdata("ed25519.pub")?, whole[0..200].clone(), "-----END OPENSSH PRIVATE KEY----------BEGIN OPENSSH PRIVATE KEY-----"] {
+            assert (try read_user_key(text, "k")) is .Err(.Config("k is not a private key that can be read here. Add it with ssh-add instead."))
+        }
+    }
+}
+
+test "keys that are already known are asked for first" {
+    assert signature_names([]) == "ssh-ed25519,ecdsa-sha2-nistp256,rsa-sha2-512,rsa-sha2-256"
+    assert signature_names(["ssh-rsa", "ssh-dss"]) == "rsa-sha2-512,rsa-sha2-256,ssh-ed25519,ecdsa-sha2-nistp256"
+}
+
+/// A server's offer with these key exchanges and signatures.
+fn server_offer(exchanges: str, signatures: str, ciphers: str, guess: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([KEXINIT; 17])
+    for names in [exchanges.clone(), signatures.clone(), ciphers.clone(), ciphers.clone(), "none", "none", "none", "none", "", ""] { push_text(mut out, names) }
+    out.push_byte(guess)
+    out.push_u32_be(0)
+    out.into_vec()
+}
+
+test "both sides choose the same" {
+    let ours = offer([0; 32], "ssh-ed25519,rsa-sha2-512")
+    let first = "curve25519-sha256"
+    assert agree(ours, server_offer(first, "rsa-sha2-512,ssh-ed25519", "x,${CIPHER}", 0))? == Chosen { signature: "ssh-ed25519", skip: false }
+    assert agree(ours, server_offer(first, "rsa-sha2-512,ssh-ed25519", CIPHER, 1))? == Chosen { signature: "ssh-ed25519", skip: true }
+    assert agree(ours, server_offer("x,${first}", "ssh-ed25519", CIPHER, 1))? == Chosen { signature: "ssh-ed25519", skip: true }
+    assert agree(ours, server_offer(first, "ssh-ed25519", CIPHER, 1))? == Chosen { signature: "ssh-ed25519", skip: false }
+    for (exchanges, signatures, ciphers, want) in [("x", "ssh-ed25519", CIPHER, "key exchange"), (first.clone(), "ssh-dss", CIPHER, "kind of server key"), (first, "ssh-ed25519", "aes128-cbc", "cipher")] {
+        let failed = try agree(ours, server_offer(exchanges, signatures, ciphers, 0))
+        assert if failed is .Err(.Protocol(m)) { m.contains(want) } else { false }
+    }
+}
+
+test "text from a server cannot control a terminal" {
+    assert plain("a\x1b[31m\nb\u{9b}é") == "a [31m b é"
+}

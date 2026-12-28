@@ -1,0 +1,87 @@
+/// Reads the servers a user trusts, from the file that `ssh` keeps (sshd(8)).
+namespace sshtunnel
+
+@derive(Copy, Eq, Show) enum Trust { Unknown, Trusted, Wrong }
+
+/// How the file calls a server.
+fn server_name(host: str, port: u16) -> str {
+    let name = std.text.ascii_lower_str(host)
+    if port == 22 { name } else { "[${name}]:${port}" }
+}
+
+/// Whether `file` has `key` for the server called `name`.
+fn trust(file: str, name: str, key: [u8]) -> Trust {
+    let out = Trust.Unknown
+    for line in lines_for(file, name) {
+        let same = std.crypto.ct_eq(line.key, key)
+        if line.mark == "@revoked" { if same { return .Wrong } }
+        else if line.mark == "" {
+            if same { out = .Trusted } else if out == .Unknown { out = .Wrong }
+        }
+    }
+    out
+}
+
+/// The line that makes `key` a trusted one for the server called `name`.
+fn known_line(name: str, key: [u8]) -> str fails { Error } {
+    let r = Reader { data: std.slice.to_vec(key) }
+    "${name} ${r.text()?} ${std.enc.base64_str(key, .Standard)}"
+}
+
+/// The kinds of keys that `file` has for a server.
+fn known_kinds(file: str, name: str) -> Vec<str> { [line.kind.clone() for line in lines_for(file, name) if line.mark == ""] }
+
+priv struct Line { mark: str, kind: str, key: Vec<u8> }
+
+/// Lines that cannot be read are skipped, like `ssh` does.
+priv fn lines_for(file: str, name: str) -> Vec<Line> {
+    let out: Vec<Line> = []
+    for text in file.split("\n") {
+        let clean = text.replace("\t", " ").replace("\r", " ")
+        let words: Vec<str> = [w.clone() for w in clean.split(" ") if w != ""]
+        if words.is_empty() || words[0].starts_with("#") { continue }
+        let mark = if words[0].starts_with("@") { words[0].clone() } else { "" }
+        let at: u64 = if mark == "" { 0 } else { 1 }
+        if words.len() < at + 3 || !names_match(words[at], name) { continue }
+        if base64(words[at + 2]) is .Some(key) { out.push(Line { mark, kind: words[at + 1].clone(), key }) }
+    }
+    out
+}
+
+fn base64(text: str) -> Option<Vec<u8>> { try { .Some(std.enc.base64_decode_vec(std.bytes.of_str(text), .Standard)?) } catch { std.Malformed { .. } => .None } }
+
+/// `patterns` has commas between them, or is one name hidden as `|1|salt|hash`.
+priv fn names_match(patterns: str, name: str) -> bool {
+    if patterns.starts_with("|") {
+        let parts: Vec<str> = [p.clone() for p in patterns.split("|")]
+        if parts.len() != 4 || parts[1] != "1" { return false }
+        let .Some(salt) = base64(parts[2]) else { return false }
+        let .Some(hash) = base64(parts[3]) else { return false }
+        return std.crypto.hmac_sha1_verify(salt, std.bytes.of_str(name), hash)
+    }
+    let out = false
+    let lower = std.text.ascii_lower_str(patterns)
+    for pattern in lower.split(",") {
+        if pattern.starts_with("!") {
+            if fits(std.bytes.of_str(pattern[1..pattern.len()]), std.bytes.of_str(name)) { return false }
+        } else if fits(std.bytes.of_str(pattern), std.bytes.of_str(name)) { out = true }
+    }
+    out
+}
+
+/// In a pattern, `*` is any text and `?` any byte.
+priv fn fits(pattern: [u8], name: [u8]) -> bool {
+    // `ends[i]` says whether the pattern so far fits the first `i` bytes.
+    let ends: Vec<bool> = Vec.filled(name.len + 1, false)
+    ends[0] = true
+    for p in pattern {
+        let before = ends[0]
+        ends[0] = before && p == '*'
+        for i in 0..name.len {
+            let here = ends[i + 1]
+            ends[i + 1] = if p == '*' { here || ends[i] } else { before && (p == '?' || p == name[i]) }
+            before = here
+        }
+    }
+    ends[name.len]
+}

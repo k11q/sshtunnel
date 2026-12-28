@@ -1,0 +1,367 @@
+/// Passes connections on through an SSH server (RFC 4254).
+namespace sshtunnel
+
+const GLOBAL_REQUEST: u8 = 80
+const REQUEST_SUCCESS: u8 = 81
+const REQUEST_FAILURE: u8 = 82
+const OPEN: u8 = 90
+const OPEN_CONFIRM: u8 = 91
+const OPEN_FAILURE: u8 = 92
+const WINDOW_ADJUST: u8 = 93
+const DATA: u8 = 94
+const EXTENDED_DATA: u8 = 95
+const EOF: u8 = 96
+const CLOSE: u8 = 97
+const CHANNEL_REQUEST: u8 = 98
+const CHANNEL_FAILURE: u8 = 100
+
+/// How much a server may send before it is passed on.
+const WINDOW: u64 = 2097152
+const MAX_DATA: u64 = 32768
+/// Local programs must wait while this much is still to be sent.
+const MAX_WAITING: u64 = 262144
+/// How often a server may leave a question without an answer.
+const MAX_UNANSWERED: u64 = 3
+
+const SERVER: u64 = 1
+const LISTENER: u64 = 2
+const STOP: u64 = 3
+/// Added to a connection's number.
+const FIRST: u64 = 10
+
+/// One local connection.
+priv linear struct Channel {
+    fd: std.os.Fd
+    id: u32
+    /// The server's number for it, once it has agreed.
+    peer: Option<u32> = .None
+    /// How much may still be sent to the server, and how much at once.
+    can_send: u64 = 0
+    max_send: u64 = 0
+    /// What the server sent and the local program has not read.
+    waiting: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much the server may still send, and how much more it can be told about.
+    can_receive: u64 = WINDOW
+    freed: u64 = 0
+    /// Which side has nothing more to send, and whether the other one was told.
+    local_done: bool = false
+    server_done: bool = false
+    told_server: bool = false
+    told_local: bool = false
+    sent_close: bool = false
+    got_close: bool = false
+    /// The local program is gone, or never got through.
+    broken: bool = false
+    /// What the poller watches it for. It is only registered when this is not empty.
+    interest: std.sys.Interest = std.sys.Interest.empty()
+}
+
+/// A local port whose connections go through an SSH server.
+pub linear struct Tunnel {
+    priv session: Session
+    priv listener: std.os.Fd
+    priv poll: std.sys.Poller
+    priv port: u16
+    priv to_host: str
+    priv to_port: u16
+    priv channels: Vec<Channel>
+    priv next_id: u32 = 0
+    priv refused: Option<str> = .None
+    priv quiet_since: u64
+    priv unanswered: u64 = 0
+    priv server_interest: std.sys.Interest = std.sys.Interest.of(.Readable)
+}
+
+/// Logs in to the SSH server and listens on a free port of this computer. Connections wait until
+/// `run` is called.
+pub fn open(config: Config) -> Tunnel
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let session = connect(config)?
+    errdefer session.close()
+    session.login(config)?
+    try {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), 0), std.sys.ListenOptions {})?
+        errdefer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let poll = std.sys.Poll.open()?
+        errdefer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, session.fd.borrow(), std.sys.Token { raw: SERVER }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+        Tunnel { session, listener, poll, port, to_host: config.to_host.clone(), to_port: config.to_port, channels: Vec.new_linear<Channel>(), quiet_since: std.sys.Clock.now() }
+    } catch { e => fail io(e) }
+}
+
+/// The port on 127.0.0.1. Every program on this computer can use it.
+pub fn Tunnel.port(t: Tunnel) -> u16 { t.port }
+
+/// Call `wake` on the result, from any thread, to end `run`. Release it afterwards.
+pub fn Tunnel.stopper(mut t: Tunnel) -> std.sys.Waker fails { Error } { try { t.poll.waker(std.sys.Token { raw: STOP })? } catch { e => fail io(e) } }
+
+pub fn Tunnel.close(move t: Tunnel) needs { std.sys.Net, std.sys.Poll } {
+    let Tunnel { session, listener, poll, channels, .. } = move t
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move listener)
+    std.Vec.drain_with(move channels) { move c => close_channel(move c) }
+    session.close()
+}
+
+priv fn close_channel(move c: Channel) needs { std.sys.Net } {
+    let Channel { fd, .. } = move c
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Passes connections on until it is stopped, and closes the tunnel. Returns why the SSH server last
+/// refused a connection, if it did. Fails when the SSH connection is lost.
+pub fn Tunnel.run(move t: Tunnel) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    defer t.close()
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        while t.session.next()? is .Some(message) { t.receive(move message)? }
+        t.move_data()?
+        t.session.flush()?
+        t.watch()?
+        try { let _ = std.sys.Poll.wait(mut t.poll, mut events, .Some(t.session.timeout_ns))? } catch { e => if !e.is_interrupted() { fail io(e) } }
+        for event in events {
+            match event.token.raw {
+                STOP => return t.refused.clone()
+                LISTENER => t.accept()?
+                SERVER => if t.session.fill()? { t.quiet_since = std.sys.Clock.now(); t.unanswered = 0 }
+                _ => {}
+            }
+        }
+        t.keep_alive()?
+    }
+}
+
+/// Finds out when the server is gone without a word, and keeps routers from forgetting it.
+priv fn Tunnel.keep_alive(mut t: Tunnel) needs { std.sys.Clock } fails { Error } {
+    let now = std.sys.Clock.now()
+    if now - t.quiet_since < t.session.timeout_ns { return }
+    if t.unanswered == MAX_UNANSWERED { fail Error.Io("The SSH server stopped answering.") }
+    let ask = std.bytes.Bytes.new()
+    ask.push_byte(GLOBAL_REQUEST)
+    push_text(mut ask, "keepalive@openssh.com")
+    ask.push_byte(1)
+    t.session.packets.push(ask.view_of())?
+    t.unanswered += 1
+    t.quiet_since = now
+}
+
+priv fn Tunnel.accept(mut t: Tunnel) needs { std.sys.Net } fails { Error } {
+    let fd = try { std.sys.Net.accept_nonblocking(t.listener)? } catch { e => {
+        // The program may have left already.
+        if e.kind is .WouldBlock || e.is_interrupted() || (e.kind is .Other { code } && code == std.os.ECONNABORTED) { return }
+        fail io(e)
+    } }
+    let c = Channel { fd, id: t.next_id }
+    t.next_id += 1
+    let ask = std.bytes.Bytes.new()
+    ask.push_byte(OPEN)
+    push_text(mut ask, "direct-tcpip")
+    ask.push_u32_be(c.id)
+    ask.push_u32_be(WINDOW.to_u32())
+    ask.push_u32_be(MAX_DATA.to_u32())
+    push_text(mut ask, t.to_host)
+    ask.push_u32_be(t.to_port.to_u32())
+    push_text(mut ask, "127.0.0.1")
+    ask.push_u32_be(0)
+    t.channels.push_linear(move c)
+    t.session.packets.push(ask.view_of())?
+}
+
+/// Asks to be told about exactly what can go on.
+priv fn Tunnel.watch(mut t: Tunnel) needs { std.sys.Poll } fails { Error } {
+    try {
+        let server = std.sys.Interest.of(.Readable)
+        if !t.session.packets.out.is_empty() { server = server.with(.Writable) }
+        if server != t.server_interest {
+            std.sys.Poll.modify_fd(mut t.poll, t.session.fd.borrow(), std.sys.Token { raw: SERVER }, server)?
+            t.server_interest = server
+        }
+        let room = t.session.packets.out.len() < MAX_WAITING
+        for i in 0..t.channels.len() {
+            let want = std.sys.Interest.empty()
+            if room && t.channels[i].may_read() { want = want.with(.Readable) }
+            if !t.channels[i].waiting.is_empty() { want = want.with(.Writable) }
+            if want == t.channels[i].interest { continue }
+            let token = std.sys.Token { raw: FIRST + t.channels[i].id.to_u64() }
+            if want.is_empty() { std.sys.Poll.deregister_fd(mut t.poll, t.channels[i].fd.borrow())? }
+            else if t.channels[i].interest.is_empty() { std.sys.Poll.register_fd(mut t.poll, t.channels[i].fd.borrow(), token, want)? }
+            else { std.sys.Poll.modify_fd(mut t.poll, t.channels[i].fd.borrow(), token, want)? }
+            t.channels[i].interest = want
+        }
+    } catch { e => fail io(e) }
+}
+
+priv fn Channel.may_read(c: Channel) -> bool { c.peer is .Some(_) && c.can_send > 0 && !c.local_done && !c.sent_close && !c.broken }
+
+/// Passes on what it can, in both directions, and removes connections that are over.
+priv fn Tunnel.move_data(mut t: Tunnel) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let i: u64 = 0
+    while i < t.channels.len() {
+        t.channels[i].write_local(mut t.session.packets)?
+        t.channels[i].read_local(mut t.session.packets)?
+        t.channels[i].finish(mut t.session.packets)?
+        if !t.channels[i].is_over() { i += 1; continue }
+        try { std.sys.Poll.deregister_fd(mut t.poll, t.channels[i].fd.borrow())? } catch { e => fail io(e) }
+        close_channel(t.channels.swap_remove(i) ?? break)
+    }
+}
+
+/// Both sides have said goodbye, or the server never agreed to the connection.
+priv fn Channel.is_over(c: Channel) -> bool { (c.sent_close && c.got_close) || (c.broken && c.peer is .None && c.got_close) }
+
+priv fn Channel.write_local(mut c: Channel, mut packets: Packets) needs { std.sys.Net } fails { Error } {
+    let at: u64 = 0
+    while at < c.waiting.len() && !c.broken {
+        at += try { std.sys.Net.send_from(c.fd, c.waiting, at)? } catch { e => {
+            if e.is_interrupted() { continue }
+            if !(e.kind is .WouldBlock) { c.broken = true }
+            break
+        } }
+    }
+    if c.broken { c.waiting.clear() } else { c.waiting.consume(at) }
+    c.freed += at
+    if c.freed < WINDOW / 2 || c.sent_close { return }
+    let .Some(peer) = c.peer else { return }
+    let more = to_channel(WINDOW_ADJUST, peer)
+    more.push_u32_be(c.freed.to_u32())
+    packets.push(more.view_of())?
+    c.can_receive += c.freed
+    c.freed = 0
+}
+
+priv fn to_channel(kind: u8, peer: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(kind)
+    out.push_u32_be(peer)
+    out
+}
+
+priv fn Channel.read_local(mut c: Channel, mut packets: Packets) needs { std.sys.Net } fails { Error } {
+    let .Some(peer) = c.peer else { return }
+    while c.may_read() && packets.out.len() < MAX_WAITING {
+        let data = std.bytes.Bytes.new()
+        let most = std.num.min(std.num.min(c.can_send, c.max_send), MAX_DATA)
+        let got = try { std.sys.Net.recv_upto(c.fd, mut data, most)? } catch { e => {
+            if e.is_interrupted() { continue }
+            if !(e.kind is .WouldBlock) { c.broken = true }
+            return
+        } }
+        if got == 0 { c.local_done = true; return }
+        let out = to_channel(DATA, peer)
+        push_sized(mut out, data.view_of())
+        packets.push(out.view_of())?
+        c.can_send -= got
+    }
+}
+
+/// Says when no more data will come.
+priv fn Channel.finish(mut c: Channel, mut packets: Packets) needs { std.sys.Net } fails { Error } {
+    let .Some(peer) = c.peer else { return }
+    if c.sent_close { return }
+    if c.local_done && !c.told_server && !c.got_close {
+        packets.push(to_channel(EOF, peer).view_of())?
+        c.told_server = true
+    }
+    let delivered = c.waiting.is_empty()
+    if c.server_done && delivered && !c.told_local {
+        let _ = (try std.sys.Net.shutdown_write(c.fd)) is .Ok(_)
+        c.told_local = true
+    }
+    if c.broken || (delivered && (c.got_close || (c.server_done && c.local_done))) {
+        packets.push(to_channel(CLOSE, peer).view_of())?
+        c.sent_close = true
+    }
+}
+
+/// Handles one message from the server.
+priv fn Tunnel.receive(mut t: Tunnel, move message: Vec<u8>) fails { Error } {
+    let r = Reader { data: message }
+    let kind = r.byte()?
+    match kind {
+        GLOBAL_REQUEST => {
+            let _ = r.bytes()?
+            if r.byte()? != 0 { t.session.packets.push([REQUEST_FAILURE])? }
+        }
+        REQUEST_SUCCESS | REQUEST_FAILURE => {}
+        OPEN => {
+            // Nobody asked the server to open connections.
+            let _ = r.bytes()?
+            let no = to_channel(OPEN_FAILURE, r.number()?)
+            no.push_u32_be(1)
+            push_text(mut no, "")
+            push_text(mut no, "")
+            t.session.packets.push(no.view_of())?
+        }
+        _ if kind >= OPEN_CONFIRM && kind <= CHANNEL_FAILURE => {
+            let id = r.number()?
+            let at: u64 = 0
+            while at < t.channels.len() && t.channels[at].id != id { at += 1 }
+            if at == t.channels.len() { fail Error.Protocol("The server used a connection that does not exist.") }
+            if kind == OPEN_FAILURE {
+                let _ = r.number()?
+                let reason = plain(r.text()?)
+                t.refused = .Some("The SSH server could not connect to ${t.to_host}:${t.to_port}: ${reason}")
+            }
+            t.channels[at].receive(kind, mut r, mut t.session.packets)?
+        }
+        _ => fail unexpected(kind)
+    }
+}
+
+priv fn Channel.receive(mut c: Channel, kind: u8, mut r: Reader, mut packets: Packets) fails { Error } {
+    if (c.peer is .None) != (kind == OPEN_CONFIRM || kind == OPEN_FAILURE) || c.got_close { fail unexpected(kind) }
+    match kind {
+        OPEN_CONFIRM => {
+            c.peer = .Some(r.number()?)
+            c.can_send = r.number()?.to_u64()
+            c.max_send = r.number()?.to_u64()
+        }
+        OPEN_FAILURE => { c.broken = true; c.got_close = true }
+        WINDOW_ADJUST => c.can_send += r.number()?.to_u64()
+        DATA | EXTENDED_DATA => {
+            if kind == EXTENDED_DATA { let _ = r.number()? }
+            let data = r.bytes()?
+            if data.len() > c.can_receive { fail Error.Protocol("The server sent more than it may.") }
+            c.can_receive -= data.len()
+            // Tunnels have no error output.
+            if kind == DATA && !c.broken && !c.sent_close { c.waiting.push_bytes(data) } else { c.freed += data.len() }
+        }
+        EOF => c.server_done = true
+        CLOSE => c.got_close = true
+        CHANNEL_REQUEST => {
+            let _ = r.bytes()?
+            if r.byte()? != 0 && c.peer is .Some(peer) && !c.sent_close { packets.push(to_channel(CHANNEL_FAILURE, peer).view_of())? }
+        }
+        _ => {}
+    }
+}
+
+/// Opens a tunnel, and calls `work` in another task with the port to use on 127.0.0.1. Closes the
+/// tunnel when `work` returns.
+@inline
+pub fn with<T: std.Portable>(config: Config, work: |u16| -> T) -> Finished<T>
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error } {
+    let tunnel = open(config)?
+    let port = tunnel.port()
+    let stopper = try { tunnel.stopper()? } catch { e => { tunnel.close(); fail e } }
+    defer stopper.release()
+    scope {
+        let working = fork {
+            let value = work(port)
+            stopper.wake()
+            value
+        }
+        let ended = try tunnel.run()
+        let value = working.join_ok()
+        match ended {
+            .Ok(refused) => Finished { value, problem: refused }
+            .Err(e) => Finished { value, problem: .Some(e.message()) }
+        }
+    }
+}
+
+/// What the work returned, and what went wrong with the tunnel meanwhile, if anything did.
+pub struct Finished<T> { pub value: T, pub problem: Option<str> }

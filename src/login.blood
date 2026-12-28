@@ -1,0 +1,93 @@
+/// Logs in with keys or a password (RFC 4252).
+namespace sshtunnel
+
+const SERVICE_REQUEST: u8 = 5
+const SERVICE_ACCEPT: u8 = 6
+const AUTH_REQUEST: u8 = 50
+const AUTH_FAILURE: u8 = 51
+const AUTH_SUCCESS: u8 = 52
+const AUTH_BANNER: u8 = 53
+const AUTH_KEY_OK: u8 = 60
+
+fn Session.login(mut s: Session, config: Config) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ask = std.bytes.Bytes.new()
+    ask.push_byte(SERVICE_REQUEST)
+    push_text(mut ask, "ssh-userauth")
+    s.packets.push(ask.view_of())?
+    if s.read()?[0] != SERVICE_ACCEPT { fail Error.Protocol("The server does not let anyone log in.") }
+
+    // Why a key could not be used, for when nothing else works.
+    let problem = ""
+    let tried: u64 = 0
+    if config.agent is .Some(path) {
+        // Without a running agent, other ways may still work.
+        for key in agent_keys(path) ?? [] {
+            tried += 1
+            if s.login_with(config.user, key, .Agent(path.clone()))? { return }
+        }
+    }
+    for path in config.key_files {
+        let .Some(text) = read_file(path)? else { continue }
+        let key = try { read_user_key(text, path)? } catch { e => { problem = " ${e.message()}"; continue } }
+        tried += 1
+        if s.login_with(config.user, key.public, .File(key.clone()))? { return }
+    }
+    if config.password is .Some(password) {
+        let out = request(config.user, "password")
+        out.push_byte(0)
+        push_text(mut out, password)
+        s.packets.push(out.view_of())?
+        out.zeroize()
+        if s.login_reply()? == AUTH_SUCCESS { return }
+        fail Error.Auth("The SSH server did not accept the password of ${config.user}.")
+    }
+    fail Error.Auth(if tried == 0 { "There is no key to log in to the SSH server with.${problem}" } else { "The SSH server did not accept any of the ${tried} keys tried for ${config.user}.${problem}" })
+}
+
+priv fn request(user: str, method: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(AUTH_REQUEST)
+    push_text(mut out, user)
+    push_text(mut out, "ssh-connection")
+    push_text(mut out, method)
+    out
+}
+
+/// The kind of the server's answer.
+priv fn Session.login_reply(mut s: Session) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let kind = AUTH_BANNER
+    while kind == AUTH_BANNER { kind = s.read()?[0] }
+    if kind != AUTH_FAILURE && kind != AUTH_SUCCESS && kind != AUTH_KEY_OK { fail unexpected(kind) }
+    kind
+}
+
+/// What can sign for a key: an agent's socket or a key file.
+priv enum Signer { Agent(str), File(UserKey) }
+
+/// Whether the server let the user in with the key `public`. It signs only if the server would accept
+/// the key, because an agent may ask the user.
+priv fn Session.login_with(mut s: Session, user: str, public: [u8], signer: Signer) -> bool
+    needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let r = Reader { data: std.slice.to_vec(public) }
+    let kind = r.text()?
+    // RSA keys must not sign with SHA-1, which their own name stands for.
+    let name = if kind == "ssh-rsa" { "rsa-sha2-512" } else { kind }
+    let ask = key_request(user, name, public, false)
+    s.packets.push(ask.view_of())?
+    if s.login_reply()? != AUTH_KEY_OK { return false }
+    let real = key_request(user, name, public, true)
+    let signed = std.bytes.Bytes.new()
+    push_sized(mut signed, s.id)
+    signed.push_bytes(real.view_of())
+    push_sized(mut real, match signer { .Agent(path) => agent_sign(path, public, signed.view_of())?, .File(key) => key.sign(signed.view_of()) })
+    s.packets.push(real.view_of())?
+    s.login_reply()? == AUTH_SUCCESS
+}
+
+priv fn key_request(user: str, name: str, public: [u8], signed: bool) -> std.bytes.Bytes {
+    let out = request(user, "publickey")
+    out.push_byte(if signed { 1 } else { 0 })
+    push_text(mut out, name)
+    push_sized(mut out, public)
+    out
+}

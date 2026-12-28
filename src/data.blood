@@ -1,0 +1,60 @@
+/// The kinds of values in SSH messages (RFC 4251, section 5).
+namespace sshtunnel
+
+/// Reads the parts of one message. Every read past the end fails, whatever the server sent.
+struct Reader { priv data: Vec<u8>, priv at: u64 = 0 }
+
+fn Reader.left(r: Reader) -> u64 { r.data.len() - r.at }
+
+fn Reader.fixed(mut r: Reader, len: u64) -> Vec<u8> fails { Error } {
+    if r.left() < len { fail Error.Protocol("A message is too short.") }
+    let out = std.slice.to_vec(r.data[r.at..r.at + len])
+    r.at += len
+    out
+}
+
+fn Reader.byte(mut r: Reader) -> u8 fails { Error } { r.fixed(1)?[0] }
+
+fn Reader.number(mut r: Reader) -> u32 fails { Error } {
+    let b = r.fixed(4)?
+    (b[0].to_u32() << 24) | (b[1].to_u32() << 16) | (b[2].to_u32() << 8) | b[3].to_u32()
+}
+
+fn Reader.bytes(mut r: Reader) -> Vec<u8> fails { Error } {
+    let len = r.number()?
+    r.fixed(len.to_u64())?
+}
+
+fn Reader.text(mut r: Reader) -> str fails { Error } { std.text.from_utf8_lossy(r.bytes()?) }
+
+/// Names with commas between them.
+fn Reader.names(mut r: Reader) -> Vec<str> fails { Error } {
+    let text = r.text()?
+    [name.clone() for name in text.split(",")]
+}
+
+/// A positive number of any size, without zeros in front.
+fn Reader.big(mut r: Reader) -> Vec<u8> fails { Error } {
+    let b = r.bytes()?
+    if b.is_empty() || b[0] >= 0x80 { fail Error.Protocol("A number is not valid.") }
+    let from: u64 = 0
+    while from < b.len() && b[from] == 0 { from += 1 }
+    std.slice.to_vec(b[from..b.len()])
+}
+
+fn push_sized(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_u32_be(data.len.to_u32())
+    out.push_bytes(data)
+}
+
+fn push_text(mut out: std.bytes.Bytes, text: str) { push_sized(mut out, std.bytes.of_str(text)) }
+
+fn push_big(mut out: std.bytes.Bytes, data: [u8]) {
+    let from: u64 = 0
+    while from < data.len && data[from] == 0 { from += 1 }
+    // A first bit of 1 would make the number negative.
+    let signed = from < data.len && data[from] >= 0x80
+    out.push_u32_be((data.len - from + if signed { 1 } else { 0 }).to_u32())
+    if signed { out.push_byte(0) }
+    out.push_bytes(data[from..data.len])
+}

@@ -1,0 +1,66 @@
+# sshtunnel
+
+SSH tunnels for [Blood](https://blood-lang.org), written in Blood, without C code or the `ssh`
+program. It does what `ssh -L` does: a port on this computer leads to a server that only an SSH server
+can reach.
+
+Early development: the API will change. Tested with OpenSSH, on macOS with Blood 0.0.25.
+
+**Neither this code nor Blood's cryptography has been audited, so do not use it for servers that
+matter.**
+
+## Install
+
+Add this to `package.blood`, then run `blood pkg lock`.
+
+```blood
+deps: [
+    Dep { name: "sshtunnel", source: .Git { url: "https://github.com/k11q/sshtunnel.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Random] }
+]
+```
+
+## Use
+
+```blood
+/// Reaches the database at `10.0.0.5:5432` through `bastion.example`.
+fn count_users() -> u64
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { sshtunnel.Error } {
+    let config = sshtunnel.Config.for_user("me", "bastion.example", 22, "10.0.0.5", 5432)?
+    let done = sshtunnel.with(config) { port => ask_database("127.0.0.1", port) }?
+    if done.problem is .Some(why) { std.sys.Stdio.eprintln(why) }
+    done.value
+}
+```
+
+- `with` opens a tunnel, runs your code in another task, and closes the tunnel afterwards. `problem`
+  says what went wrong with the tunnel meanwhile.
+- `open`, `Tunnel.run` and `Tunnel.stopper` do the same in steps, for a tunnel that stays open.
+- `Config.for_user` uses the agent, `~/.ssh/id_ed25519` and `~/.ssh/known_hosts` of this person.
+  Fill in a `Config` yourself for anything else.
+
+If the other end uses TLS, check its certificate for the real server's name, not for `127.0.0.1`.
+
+## Security
+
+- A server that is not in `known_hosts`, or has another key there, is refused before anything secret is
+  sent. The error has the key's fingerprint, and the line to add if the user accepts it. Nothing is ever
+  added by itself.
+- While a tunnel is open, every program on this computer can use its port, as with `ssh -L`.
+- Only these are offered: `curve25519-sha256`, `aes256-gcm@openssh.com`, and server keys of the kinds
+  Ed25519, ECDSA P-256 and RSA with SHA-2.
+
+## Limits
+
+- Logs in with an agent, an Ed25519 key file without a passphrase, or a password. No certificates, no
+  one-time codes, and no other kinds of key files: add those keys to your agent.
+- Does not read `~/.ssh/config`.
+- Only tunnels: no shell, no files, and no ports on the server's side.
+
+## Test
+
+```sh
+./check.sh
+```
+
+This tests against a real OpenSSH server in Docker when Docker is running. The keys in `testdata/` are
+only for these tests.

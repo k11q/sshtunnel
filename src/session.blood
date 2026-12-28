@@ -1,0 +1,285 @@
+/// An encrypted connection to an SSH server (RFC 4253).
+namespace sshtunnel
+
+const DISCONNECT: u8 = 1
+const KEXINIT: u8 = 20
+const NEWKEYS: u8 = 21
+const ECDH_INIT: u8 = 30
+const ECDH_REPLY: u8 = 31
+
+const VERSION: str = "SSH-2.0-sshtunnel_0.1"
+const CIPHER: str = "aes256-gcm@openssh.com"
+/// Both names mean the same.
+const EXCHANGES: str = "curve25519-sha256,curve25519-sha256@libssh.org"
+
+linear struct Session {
+    fd: std.os.Fd
+    priv poll: std.sys.Poller
+    packets: Packets = Packets {}
+    timeout_ns: u64
+    priv server_version: str = ""
+    /// Names this connection in signatures.
+    id: Vec<u8> = []
+    priv server_key: Vec<u8> = []
+}
+
+fn io(e: std.sys.IoError) -> Error { .Io("${e}") }
+
+/// Connects and makes sure that the server is the right one.
+fn connect(config: Config) -> Session needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let s = start(dial(config)?, config.timeout_ms * 1000000)?
+    errdefer s.close()
+    s.packets.out.push_str("${VERSION}\r\n")
+    s.server_version = s.read_version()?
+    let name = server_name(config.host, config.port)
+    s.exchange(.None, known_kinds(config.known_hosts, name))?
+    let fingerprint = fingerprint(s.server_key)
+    match trust(config.known_hosts, name, s.server_key) {
+        .Trusted => {}
+        .Unknown => fail Error.UnknownServer { name, fingerprint, line: known_line(name, s.server_key)? }
+        .Wrong => fail Error.WrongServer { name, fingerprint }
+    }
+    s
+}
+
+priv fn unknown_host(host: str) -> Error { .Io("There is no SSH server called ${host}.") }
+
+priv fn dial(config: Config) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let addresses: Vec<str> = if parse_ip(config.host) is .Some(_) { [config.host.clone()] } else { try { std.sys.Dns.resolve(config.host)? } catch { _ => fail unknown_host(config.host) } }
+    let last = unknown_host(config.host)
+    let timeout = std.os.Timespec { sec: (config.timeout_ms / 1000).to_i64(), nsec: (config.timeout_ms % 1000 * 1000000).to_i64() }
+    for address in addresses {
+        let .Some(ip) = parse_ip(address) else { continue }
+        let dialed: Result<std.os.Fd, Error> = try { .Ok(std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, config.port), .Some(timeout))?) } catch { e => .Err(Error.Io("The SSH server ${config.host} cannot be reached: ${e}")) }
+        match move dialed {
+            .Ok(fd) => return move fd
+            .Err(e) => last = e
+        }
+    }
+    fail last
+}
+
+priv fn parse_ip(text: str) -> Option<std.sys.IpAddr> { try { .Some(std.sys.IpAddr.parse(text)?) } catch { std.Malformed { .. } => .None } }
+
+fn start(move fd: std.os.Fd, timeout_ns: u64) -> Session needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    errdefer std.sys.Net.close_quiet(move fd)
+    try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poll = std.sys.Poll.open()?
+        errdefer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        Session { fd, poll, timeout_ns }
+    } catch { e => fail io(e) }
+}
+
+fn Session.close(move s: Session) needs { std.sys.Net, std.sys.Poll } {
+    let Session { fd, poll, .. } = move s
+    std.sys.Poll.close(mut poll) ?? ()
+    std.sys.Net.close_quiet(move fd)
+}
+
+/// Sends what the socket takes now.
+fn Session.flush(mut s: Session) needs { std.sys.Net } fails { Error } {
+    let at: u64 = 0
+    while at < s.packets.out.len() {
+        at += try { std.sys.Net.send_from(s.fd, s.packets.out, at)? } catch { e => if e.kind is .WouldBlock || e.is_interrupted() { break } else { fail io(e) } }
+    }
+    s.packets.out.consume(at)
+}
+
+/// Reads what has arrived. Returns whether there was anything.
+fn Session.fill(mut s: Session) -> bool needs { std.sys.Net } fails { Error } {
+    let got = try { std.sys.Net.recv_upto(s.fd, mut s.packets.input, 65536)? } catch { e => if e.kind is .WouldBlock || e.is_interrupted() { return false } else { fail io(e) } }
+    if got == 0 { fail Error.Io("The SSH server closed the connection.") }
+    true
+}
+
+/// Sends everything, and waits for more to arrive.
+priv fn Session.wait(mut s: Session, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    loop {
+        s.flush()?
+        if s.fill()? { return }
+        let now = std.sys.Clock.now()
+        if now >= until { fail Error.Io("The SSH server did not answer in time.") }
+        let want = std.sys.Interest.of(.Readable)
+        if !s.packets.out.is_empty() { want = want.with(.Writable) }
+        let events: Vec<std.sys.PollEvent> = []
+        try {
+            std.sys.Poll.modify_fd(mut s.poll, s.fd.borrow(), std.sys.Token { raw: 1 }, want)?
+            let _ = std.sys.Poll.wait(mut s.poll, mut events, .Some(until - now))?
+        } catch { e => if !e.is_interrupted() { fail io(e) } }
+    }
+}
+
+/// Waits for the next message that is not only for the connection itself.
+fn Session.read(mut s: Session) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let until = std.sys.Clock.now() + s.timeout_ns
+    loop {
+        if s.next()? is .Some(message) { return message }
+        s.wait(until)?
+    }
+}
+
+/// The next message that has arrived. Agrees on new keys when the server wants that.
+fn Session.next(mut s: Session) -> Option<Vec<u8>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    while s.packets.pop()? is .Some(message) {
+        match message[0] {
+            DISCONNECT => fail disconnected(move message)
+            // Ignore, unimplemented, debug and extension information.
+            2 | 3 | 4 | 7 => {}
+            KEXINIT if !s.id.is_empty() => s.exchange(.Some(message), [])?
+            _ => return .Some(message)
+        }
+    }
+    .None
+}
+
+priv fn disconnected(move message: Vec<u8>) -> Error {
+    try {
+        let r = Reader { data: message }
+        let _ = r.fixed(5)?
+        .Io("The SSH server ended the connection: ${plain(r.text()?)}")
+    } catch { e => e }
+}
+
+/// Text from a server that is safe to show.
+fn plain(text: str) -> str {
+    let out = ""
+    for c: u32 in text.chars() { out.push_scalar(if c < 32 || (c >= 127 && c < 160) { 32 } else { c }) }
+    out
+}
+
+/// Servers may send other lines first.
+fn Session.read_version(mut s: Session) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let until = std.sys.Clock.now() + s.timeout_ns
+    let from: u64 = 0
+    loop {
+        for i in from..s.packets.input.len() {
+            if s.packets.input.byte(i) != '\n' { continue }
+            let line = std.text.from_utf8_lossy(s.packets.input.view_range(from, i))
+            from = i + 1
+            if !line.starts_with("SSH-") { continue }
+            s.packets.input.consume(from)
+            let version = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line }
+            if !version.starts_with("SSH-2.0-") && !version.starts_with("SSH-1.99-") { fail Error.Protocol("This SSH server is too old.") }
+            return version
+        }
+        if s.packets.input.len() > 16384 { fail Error.Protocol("This is not an SSH server.") }
+        s.wait(until)?
+    }
+}
+
+/// Agrees on new keys. `theirs` is the server's offer, if it came first.
+/// shortcut: never asks for new keys itself, add that if a tunnel must carry more than 64 GB with a
+/// server that does not ask either.
+fn Session.exchange(mut s: Session, theirs: Option<Vec<u8>>, known: Vec<str>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ours = offer(random32()?, signature_names(known))
+    s.packets.push(ours)?
+    let their_offer = if theirs is .Some(message) { message.clone() } else { s.expect(KEXINIT)? }
+    let chosen = agree(ours, their_offer)?
+    let secret = random32()?
+    let point = std.crypto.x25519_public(secret)
+    let init = std.bytes.Bytes.new()
+    init.push_byte(ECDH_INIT)
+    push_sized(mut init, point)
+    s.packets.push(init.view_of())?
+    // The server guessed what would be chosen, and was wrong.
+    if chosen.skip { let _ = s.read()? }
+    let r = Reader { data: s.expect(ECDH_REPLY)?, at: 1 }
+    let key = r.bytes()?
+    let their_point = r.bytes()?
+    let signature = r.bytes()?
+    if their_point.len() != 32 { fail Error.Protocol("The server's key has a wrong size.") }
+    let shared = try { std.crypto.x25519_shared(secret, array32(their_point))? } catch { _ => fail Error.Protocol("The server's key is not safe to use.") }
+
+    let all = std.bytes.Bytes.new()
+    push_text(mut all, VERSION)
+    push_text(mut all, s.server_version)
+    push_sized(mut all, ours)
+    push_sized(mut all, their_offer)
+    push_sized(mut all, key)
+    push_sized(mut all, point)
+    push_sized(mut all, their_point)
+    push_big(mut all, shared)
+    let hash = std.crypto.sha256(all.view_of())
+    check_signature(chosen.signature, key, hash, signature)?
+    if s.id.is_empty() {
+        s.id = std.slice.to_vec(hash)
+        s.server_key = key
+    } else if key != s.server_key { fail Error.Protocol("The server changed its key.") }
+
+    s.packets.push([NEWKEYS])?
+    s.packets.seal = .Some(cipher(derive(shared, hash, 'C', s.id))?)
+    let _ = std.slice.copy_bytes(mut s.packets.seal_nonce, derive(shared, hash, 'A', s.id)[0..12])
+    let _ = s.expect(NEWKEYS)?
+    s.packets.open = .Some(cipher(derive(shared, hash, 'D', s.id))?)
+    let _ = std.slice.copy_bytes(mut s.packets.open_nonce, derive(shared, hash, 'B', s.id)[0..12])
+}
+
+fn Session.expect(mut s: Session, kind: u8) -> Vec<u8> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let message = s.read()?
+    if message[0] != kind { fail unexpected(message[0]) }
+    message
+}
+
+fn unexpected(kind: u8) -> Error { .Protocol("The server sent message ${kind} at the wrong time.") }
+
+fn random32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    try { array32(std.sys.Random.bytes(32)?) } catch { _ => fail Error.Io("There are no random numbers.") }
+}
+
+/// A key or first nonce made from what both sides know (RFC 4253, section 7.2).
+fn derive(shared: [u8], hash: [u8], letter: u8, id: [u8]) -> [u8; 32] {
+    let all = std.bytes.Bytes.new()
+    push_big(mut all, shared)
+    all.push_bytes(hash)
+    all.push_byte(letter)
+    all.push_bytes(id)
+    let out = std.crypto.sha256(all.view_of())
+    all.zeroize()
+    out
+}
+
+/// The signatures to ask for. Those for known keys come first, or else the server would prove itself
+/// with a key that is not in `known_hosts`.
+fn signature_names(known: Vec<str>) -> str {
+    let out: Vec<str> = [name.clone() for (name, kind) in SIGNATURES if known.contains(kind)]
+    for (name, kind) in SIGNATURES { if !known.contains(kind) { out.push(name.clone()) } }
+    std.text.join(out, ",")
+}
+
+/// What this client can do, to choose from.
+fn offer(random: [u8; 32], move signatures: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(KEXINIT)
+    out.push_bytes(random[0..16])
+    // The cipher also protects against changes, so the name after it is never used.
+    for names in [EXCHANGES, signatures, CIPHER, CIPHER, "hmac-sha2-256", "hmac-sha2-256", "none", "none", "", ""] { push_text(mut out, names) }
+    out.push_byte(0)
+    out.push_u32_be(0)
+    out.into_vec()
+}
+
+/// `skip` means that the server's next message must be ignored.
+@derive(Eq, Show) struct Chosen { signature: str, skip: bool }
+
+/// What both can do. The client's order counts.
+fn agree(ours: [u8], theirs: [u8]) -> Chosen fails { Error } {
+    let a = Reader { data: std.slice.to_vec(ours), at: 17 }
+    let b = Reader { data: std.slice.to_vec(theirs), at: 17 }
+    let signature = ""
+    let guessed = true
+    for i in 0..8 {
+        let mine = a.names()?
+        let other = b.names()?
+        let both: Vec<str> = [name.clone() for name in mine if other.contains(name)]
+        // The names for checks against changes.
+        if i == 4 || i == 5 { continue }
+        if both.is_empty() { fail Error.Protocol("This client and the server have no ${["key exchange", "kind of server key", "cipher", "cipher", "", "", "compression", "compression"][i]} in common. The server has: ${plain(std.text.join(other, ", "))}") }
+        if i < 2 && mine[0] != other[0] { guessed = false }
+        if i == 1 { signature = both[0].clone() }
+    }
+    let _ = b.names()?
+    let _ = b.names()?
+    Chosen { signature, skip: b.byte()? != 0 && !guessed }
+}
