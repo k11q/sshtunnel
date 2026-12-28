@@ -15,7 +15,7 @@ Add this to `package.blood`, then run `blood pkg lock`.
 
 ```blood
 deps: [
-    Dep { name: "sshtunnel", source: .Git { url: "https://github.com/k11q/sshtunnel.git", tag: "v0.3.0" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] }
+    Dep { name: "sshtunnel", source: .Git { url: "https://github.com/k11q/sshtunnel.git", tag: "v0.4.0" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] }
 ]
 ```
 
@@ -37,6 +37,9 @@ fn count_users() -> u64
 - `open`, `Tunnel.run` and `Tunnel.stopper` do the same in steps, for a tunnel that stays open.
 - `Config.through` goes through a tunnel that is open already, for a server behind another one: put one
   `with` inside the work of the other. Each server has to prove its own name.
+- With `Config.command`, each connection to the port runs a command on the SSH server instead, such as `cat file`, and
+  gets what it prints. Any program on this computer can do that while the tunnel is open, so let the command ask for
+  a secret first if that matters.
 - `settings(user_config(home)?, "db")?` tells what `~/.ssh/config` says about the server `db`: its real
   name, user, port, keys, agent and the servers on the way. `jumps` reads such a list on its own.
 - If the server asks for something else, such as a one-time code, `open` and `with` fail with `Error.Asks`. Ask the
@@ -62,7 +65,7 @@ If the other end uses TLS, check its certificate for the real server's name, not
 - One question for each login, apart from the password.
 - Of `~/.ssh/config`, `Match` is only followed for `all`, `ProxyCommand` is told but not run, and a file
   that a `Host` block includes counts for every server.
-- Only tunnels: no shell, no files, and no ports on the server's side.
+- Only tunnels and commands: no terminal, no file transfer, no exit codes, and no ports on the server's side.
 
 ## Test
 

@@ -11,6 +11,9 @@ namespace sshtunnel
     /// The other end of the tunnel, as the SSH server calls it.
     pub to_host: str
     pub to_port: u16
+    /// Runs this on the SSH server for each connection to the tunnel's port, instead of connecting it to `to_host`. The
+    /// connection is what the command reads and writes. The shell of the server takes it apart, so quote it.
+    pub command: Option<str> = .None
     /// The text of a `known_hosts` file. Other servers are refused.
     pub known_hosts: str = ""
     /// The socket of a running `ssh-agent`, whose keys are tried first.

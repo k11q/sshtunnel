@@ -132,6 +132,28 @@ test "why the other end cannot be reached is told" {
     }
 }
 
+test "a command answers each connection, and its errors are told" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(config) = server("ed25519")? else { return }
+        config.password = .Some("secret")
+        config.command = .Some("cat")
+        let done = with(config) { port => echo_many(port) }?
+        assert done.value && done.problem == .None
+        config.command = .Some("printf 'a b' | tr ' ' _; echo oh no >&2")
+        let said = with(config) { port => heard(port) ?? "" }?
+        assert said.value == "a_b" && said.problem == .Some("oh no ")
+    }
+}
+
+/// Everything that comes from `port`.
+priv fn heard(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = dial_local(port)?
+    defer std.sys.Net.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut got, 100)? > 0 {}
+    std.text.from_utf8_lossy(got.view_of())
+}
+
 /// Says something, and returns how much came back at first.
 priv fn talk(port: u16) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
     let fd = dial_local(port)?

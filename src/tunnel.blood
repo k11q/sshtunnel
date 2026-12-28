@@ -20,6 +20,8 @@ const WINDOW: u64 = 2097152
 const MAX_DATA: u64 = 32768
 /// Local programs must wait while this much is still to be sent.
 const MAX_WAITING: u64 = 262144
+/// How much of an error is kept.
+const MAX_SAID: u64 = 1000
 /// How often a server may leave a question without an answer.
 const MAX_UNANSWERED: u64 = 3
 
@@ -64,6 +66,7 @@ pub linear struct Tunnel {
     priv port: u16
     priv to_host: str
     priv to_port: u16
+    priv command: Option<str>
     priv channels: Vec<Channel>
     priv next_id: u32 = 0
     priv refused: Option<str> = .None
@@ -88,7 +91,7 @@ pub fn open(config: Config) -> Tunnel
         errdefer { std.sys.Poll.close(mut poll) ?? () }
         std.sys.Poll.register_fd(mut poll, session.fd.borrow(), std.sys.Token { raw: SERVER }, std.sys.Interest.of(.Readable))?
         std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-        Tunnel { session, listener, poll, port, to_host: config.to_host.clone(), to_port: config.to_port, channels: Vec.new_linear<Channel>(), quiet_since: std.sys.Clock.now() }
+        Tunnel { session, listener, poll, port, to_host: config.to_host.clone(), to_port: config.to_port, command: config.command.clone(), channels: Vec.new_linear<Channel>(), quiet_since: std.sys.Clock.now() }
     } catch { e => fail io(e) }
 }
 
@@ -112,7 +115,7 @@ priv fn close_channel(move c: Channel) needs { std.sys.Net } {
 }
 
 /// Passes connections on until it is stopped, and closes the tunnel. Returns why the SSH server last
-/// refused a connection, if it did. Fails when the SSH connection is lost.
+/// refused a connection, or the last thing that a command wrote as an error. Fails when the SSH connection is lost.
 pub fn Tunnel.run(move t: Tunnel) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     defer t.close()
     let events: Vec<std.sys.PollEvent> = []
@@ -158,14 +161,16 @@ priv fn Tunnel.accept(mut t: Tunnel) needs { std.sys.Net } fails { Error } {
     t.next_id += 1
     let ask = std.bytes.Bytes.new()
     ask.push_byte(OPEN)
-    push_text(mut ask, "direct-tcpip")
+    push_text(mut ask, if t.command is .Some(_) { "session" } else { "direct-tcpip" })
     ask.push_u32_be(c.id)
     ask.push_u32_be(WINDOW.to_u32())
     ask.push_u32_be(MAX_DATA.to_u32())
-    push_text(mut ask, t.to_host)
-    ask.push_u32_be(t.to_port.to_u32())
-    push_text(mut ask, "127.0.0.1")
-    ask.push_u32_be(0)
+    if t.command is .None {
+        push_text(mut ask, t.to_host)
+        ask.push_u32_be(t.to_port.to_u32())
+        push_text(mut ask, "127.0.0.1")
+        ask.push_u32_be(0)
+    }
     t.channels.push_linear(move c)
     t.session.packets.push(ask.view_of())?
 }
@@ -303,15 +308,23 @@ priv fn Tunnel.receive(mut t: Tunnel, move message: Vec<u8>) fails { Error } {
             if kind == OPEN_FAILURE {
                 let _ = r.number()?
                 let reason = plain(r.text()?)
-                t.refused = .Some("The SSH server could not connect to ${t.to_host}:${t.to_port}: ${reason}")
+                t.refused = .Some(if t.command is .Some(_) { "The SSH server does not run commands: ${reason}" } else { "The SSH server could not connect to ${t.to_host}:${t.to_port}: ${reason}" })
             }
-            t.channels[at].receive(kind, mut r, mut t.session.packets)?
+            if t.channels[at].receive(kind, mut r, mut t.session.packets)? is .Some(said) { t.refused = .Some(said) }
+            if kind == OPEN_CONFIRM && t.command is .Some(command) && t.channels[at].peer is .Some(peer) {
+                let ask = to_channel(CHANNEL_REQUEST, peer)
+                push_text(mut ask, "exec")
+                ask.push_byte(0)
+                push_text(mut ask, command)
+                t.session.packets.push(ask.view_of())?
+            }
         }
         _ => fail unexpected(kind)
     }
 }
 
-priv fn Channel.receive(mut c: Channel, kind: u8, mut r: Reader, mut packets: Packets) fails { Error } {
+/// Returns what a command wrote as an error.
+priv fn Channel.receive(mut c: Channel, kind: u8, mut r: Reader, mut packets: Packets) -> Option<str> fails { Error } {
     if (c.peer is .None) != (kind == OPEN_CONFIRM || kind == OPEN_FAILURE) || c.got_close { fail unexpected(kind) }
     match kind {
         OPEN_CONFIRM => {
@@ -326,8 +339,8 @@ priv fn Channel.receive(mut c: Channel, kind: u8, mut r: Reader, mut packets: Pa
             let data = r.bytes()?
             if data.len() > c.can_receive { fail Error.Protocol("The server sent more than it may.") }
             c.can_receive -= data.len()
-            // Tunnels have no error output.
             if kind == DATA && !c.broken && !c.sent_close { c.waiting.push_bytes(data) } else { c.freed += data.len() }
+            if kind == EXTENDED_DATA { return .Some(plain(std.text.from_utf8_lossy(data[0..std.num.min(data.len(), MAX_SAID)]))) }
         }
         EOF => c.server_done = true
         CLOSE => c.got_close = true
@@ -337,6 +350,7 @@ priv fn Channel.receive(mut c: Channel, kind: u8, mut r: Reader, mut packets: Pa
         }
         _ => {}
     }
+    .None
 }
 
 /// Opens a tunnel, and calls `work` in another task with the port to use on 127.0.0.1. Closes the
