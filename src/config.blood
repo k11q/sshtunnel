@@ -5,6 +5,9 @@ namespace sshtunnel
     pub host: str
     pub port: u16 = 22
     pub user: str
+    /// Connect to this port on 127.0.0.1 instead, which must lead to `host`, as another tunnel does. `known_hosts`
+    /// is still searched for `host`.
+    pub through: Option<u16> = .None
     /// The other end of the tunnel, as the SSH server calls it.
     pub to_host: str
     pub to_port: u16
@@ -21,8 +24,8 @@ namespace sshtunnel
     pub timeout_ms: u64 = 10000
 }
 
-/// Uses the agent, key and known servers that `ssh` uses for this person. It does not read
-/// `~/.ssh/config`.
+/// Uses the agent, key and known servers that `ssh` uses for this person. See `settings` for what
+/// `~/.ssh/config` says.
 pub fn Config.for_user(user: str, host: str, port: u16, to_host: str, to_port: u16) -> Config needs { std.sys.Env, std.sys.Fs } fails { Error } {
     let .Some(home) = std.sys.Env.var("HOME") else { fail Error.Config("There is no home folder.") }
     Config {

@@ -200,3 +200,23 @@ priv fn echo_after_silence(port: u16) -> bool needs { std.sys.Net, std.sys.Clock
     std.sys.Clock.sleep(std.time.millis(3500))
     echo(port, 10, 6)
 }
+
+test "a server behind another one is reached, and has to prove its own name" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(config) = server("ed25519")? else { return }
+        config.key_files = ["testdata/ed25519"]
+        // The test server also plays the one behind it.
+        let first = Config { to_port: 22, ..config.clone() }
+        let key = testdata("ed25519.pub")?
+        for (name, trusted) in [("inner", true), ("other", false)] {
+            let second = Config { host: "inner", port: 22, known_hosts: "${name} ${key}", ..config.clone() }
+            let done = with(first) { port => problem_behind(Config { through: .Some(port), ..second.clone() }) }?
+            assert if trusted { done.value is .None } else { done.value is .Some(.UnknownServer { name: asked, .. }) && asked == "inner" }
+        }
+    }
+}
+
+/// What goes wrong with a tunnel over another one, if anything does.
+priv fn problem_behind(config: Config) -> Option<Error> needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    try { let same = with(config) { port => echo(port, 100000, 6) }?.value; if same { .None } else { .Some(.Io("The echo was wrong.")) } } catch { e => .Some(e) }
+}

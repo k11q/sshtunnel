@@ -1,0 +1,192 @@
+/// Reads `~/.ssh/config`, as far as tunnels need it (ssh_config(5)).
+namespace sshtunnel
+
+/// How deep files can include others.
+const MAX_DEPTH: u64 = 16
+
+/// A server on the way to another one. What is missing comes from the settings for `host`.
+@derive(Eq, Show) pub struct Jump { pub host: str, pub user: str = "", pub port: Option<u16> = .None }
+
+/// What a config file says about a server. Paths can start with `~`.
+@derive(Eq, Show) pub struct Settings {
+    pub host: str
+    pub user: str = ""
+    pub port: Option<u16> = .None
+    pub key_files: Vec<str> = []
+    /// The socket of an agent, `none`, or `SSH_AUTH_SOCK` for the usual one.
+    pub agent: str = ""
+    /// In the order to go through them.
+    pub jumps: Vec<Jump> = []
+    /// `ssh` would run a program to get there, which this package does not do.
+    pub runs_command: bool = false
+}
+
+/// The text of `~/.ssh/config` with the files that it includes. Without one, it says nothing.
+/// shortcut: an included file counts even in a `Host` block for other servers, add the conditions of the
+/// block if someone relies on that.
+pub fn user_config(home: str) -> str needs { std.sys.Fs } fails { Error } { read_config("${home}/.ssh/config", home, 0)? }
+
+priv fn read_config(path: str, home: str, depth: u64) -> str needs { std.sys.Fs } fails { Error } {
+    if depth == MAX_DEPTH { return "" }
+    let out = ""
+    // Its own part goes on after an included one.
+    let block = "Match all"
+    for line in (read_file(path)? ?? "").split("\n") {
+        let words = words_of(line)
+        let key = if words.is_empty() { "" } else { std.text.lower(words[0]) }
+        if key != "include" {
+            if key == "host" || key == "match" { block = line.clone() }
+            out.push("${line}\n")
+            continue
+        }
+        for i in 1..words.len() {
+            for file in files_like(at_home(words[i], home)) { out.push(read_config(file, home, depth + 1)?) }
+        }
+        out.push("${block}\n")
+    }
+    out
+}
+
+priv fn at_home(path: str, home: str) -> str {
+    if path.starts_with("~/") { "${home}${path[1..path.len()]}" } else if path.starts_with("/") { path.clone() } else { "${home}/.ssh/${path}" }
+}
+
+/// The files that `path` means, where its last part can have a `*` or `?`.
+priv fn files_like(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let name = std.path.file_name(path) ?? ""
+    if !name.contains("*") && !name.contains("?") { return [path.clone()] }
+    let dir = path[0..path.len() - name.len()].clone()
+    let out: Vec<str> = []
+    // As for ssh, a missing folder is no mistake.
+    for entry in std.sys.Fs.list(dir) ?? [] { if matches(name, entry.name) && !entry.name.starts_with(".") { out.push("${dir}${entry.name}") } }
+    out.sort()
+    out
+}
+
+/// What `text` says about the server that the user calls `alias`. Fails if the way there cannot be read,
+/// because going there directly would be another way.
+pub fn settings(text: str, alias: str) -> Settings fails { Error } {
+    let out = Settings { host: "" }
+    let active = true
+    // Of these two, the first counts.
+    let has_way = false
+    for line in text.split("\n") {
+        let words = words_of(line)
+        if words.len() < 2 { continue }
+        let value = words[1].clone()
+        let key = std.text.lower(words[0])
+        if key == "host" { active = is_for(words, alias); continue }
+        // Other conditions can run programs, so they are never true here.
+        if key == "match" { active = words.len() == 2 && std.text.lower(value) == "all"; continue }
+        if !active { continue }
+        match key {
+            "hostname" => if out.host == "" { out.host = value }
+            "user" => if out.user == "" { out.user = value }
+            "port" => if out.port is .None { out.port = port_of(value) }
+            "identityfile" => out.key_files.push(value)
+            "identityagent" => if out.agent == "" { out.agent = value }
+            "proxyjump" => if !has_way { has_way = true; out.jumps = jumps(value)? }
+            "proxycommand" => if !has_way { has_way = true; out.runs_command = std.text.lower(value) != "none" }
+            _ => {}
+        }
+    }
+    out.host = if out.host == "" { alias.clone() } else { filled(out.host, alias, out.user) }
+    for i in 0..out.key_files.len() { out.key_files[i] = filled(out.key_files[i], out.host, out.user) }
+    out.agent = filled(out.agent, out.host, out.user)
+    out
+}
+
+/// The parts of a line: the key, and its values. Quotes keep spaces together.
+priv fn words_of(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let (word, quoted, some) = ("", false, false)
+    for c: u32 in line.chars() {
+        if c == '"' { quoted = !quoted; some = true; continue }
+        // Only the key can have a `=` after it.
+        let gap = c == ' ' || c == '\t' || c == '\r' || c == '=' && (out.is_empty() || out.len() == 1 && !some)
+        if quoted || !gap && c != '#' || c == '#' && some { word.push_scalar(c); some = true; continue }
+        if some { out.push(std.mem.replace(mut word, "")); some = false }
+        if c == '#' { return out }
+    }
+    if some { out.push(word) }
+    out
+}
+
+priv fn is_for(words: [str], alias: str) -> bool {
+    let found = false
+    for i in 1..words.len() {
+        if words[i].starts_with("!") { if matches(words[i][1..words[i].len()].clone(), alias) { return false } }
+        else { found = found || matches(words[i], alias) }
+    }
+    found
+}
+
+/// Whether `text` is like `pattern`, where `*` is anything and `?` is one byte.
+priv fn matches(pattern: str, text: str) -> bool {
+    let (p, t): (u64, u64) = (0, 0)
+    // Where the last `*` was, and how much it stands for so far.
+    let star: Option<(u64, u64)> = .None
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' { star = .Some((p, t)); p += 1; continue }
+        if p < pattern.len() && (pattern.byte(p) == '?' || pattern.byte(p) == text.byte(t)) { p += 1; t += 1; continue }
+        let .Some((at, from)) = star else { return false }
+        star = .Some((at, from + 1))
+        p = at + 1
+        t = from + 1
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' { p += 1 }
+    p == pattern.len()
+}
+
+priv fn filled(text: str, host: str, user: str) -> str {
+    let out = ""
+    let marked = false
+    for c: u32 in text.chars() {
+        if !marked { if c == '%' { marked = true } else { out.push_scalar(c) }; continue }
+        marked = false
+        match c { 'h' => out.push(host), 'r' => out.push(user), 'd' => out.push("~"), '%' => out.push("%"), _ => { out.push("%"); out.push_scalar(c) } }
+    }
+    out
+}
+
+priv fn port_of(text: str) -> Option<u16> {
+    let number: Option<u64> = try std.text.parse_u64(text)
+    if number is .Some(n) && n >= 1 && n <= 65535 { .Some(n.to_u16()) } else { .None }
+}
+
+/// Reads servers with commas between them, such as `me@first:2222,second`. The way goes through them in
+/// this order.
+pub fn jumps(text: str) -> Vec<Jump> fails { Error } {
+    let all = std.text.trim(text)
+    if all == "" || std.text.lower(all) == "none" { return [] }
+    [jump(std.text.trim(part))? for part in all.split(",")]
+}
+
+priv fn jump(text: str) -> Jump fails { Error } {
+    let bad = Error.Config("Write servers on the way like me@first.example:22, second.example. This is not one: ${text}")
+    let rest = if text.starts_with("ssh://") { text[6..text.len()].clone() } else { text.clone() }
+    let out = Jump { host: "" }
+    if (try rest.find("@")) is .Ok(at) {
+        out.user = rest[0..at].clone()
+        rest = rest[at + 1..rest.len()].clone()
+        if out.user == "" { fail bad }
+    }
+    let port = ""
+    if rest.starts_with("[") {
+        let .Ok(end) = try rest.find("]") else { fail bad }
+        out.host = rest[1..end].clone()
+        port = rest[end + 1..rest.len()].clone()
+    } else {
+        let colons = rest.split(":").len() - 1
+        // More of them are an IPv6 address.
+        let end = if colons == 1 { rest.find(":") ?? rest.len() } else { rest.len() }
+        out.host = rest[0..end].clone()
+        port = rest[end..rest.len()].clone()
+    }
+    if port != "" {
+        out.port = if port.starts_with(":") { port_of(port[1..port.len()].clone()) } else { .None }
+        if out.port is .None { fail bad }
+    }
+    if out.host == "" || out.host.contains(" ") || out.host.contains("/") { fail bad }
+    out
+}

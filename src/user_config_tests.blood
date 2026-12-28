@@ -1,0 +1,56 @@
+/// Reading `~/.ssh/config`.
+namespace sshtunnel
+
+test "the first value for a server counts, like for ssh" {
+    let text = "# mine\nHost db other\n  HostName 10.0.0.5\n  User=me\n  Port \"2222\"\n  IdentityFile ~/.ssh/one\n\nHost *\n\tuser nobody\n  port 22\n  identityfile \"~/my keys/two\" # both count\n  IdentityAgent ~/agent.sock\n  ProxyJump jump1,root@jump2:2200\n"
+    let s = settings(text, "db")?
+    assert s == Settings { host: "10.0.0.5", user: "me", port: .Some(2222), key_files: ["~/.ssh/one", "~/my keys/two"], agent: "~/agent.sock", jumps: [Jump { host: "jump1" }, Jump { host: "jump2", user: "root", port: .Some(2200) }] }
+    let t = settings(text, "x")?
+    assert t.host == "x" && t.user == "nobody" && t.key_files == ["~/my keys/two"]
+}
+
+test "patterns choose servers" {
+    for (pattern, alias, yes) in [("*.example.com", "a.example.com", true), ("*.example.com", "example.com", false), ("db?", "db1", true), ("db?", "db", false), ("* !db", "db", false), ("* !db", "web", true), ("!db", "web", false), ("a*b*c", "a1b2b3c", true), ("DB", "db", false), ("\"db\"", "db", true)] {
+        assert (settings("Host ${pattern}\nUser me", alias)?.user == "me") == yes
+    }
+    // Before the first `Host`, everything is for all.
+    assert settings("User me\nHost x\nUser you", "x")?.user == "me"
+}
+
+test "what cannot be followed is told or skipped" {
+    assert settings("Match host db exec \"rm x\"\nUser evil\nMatch all\nPort 7", "db")? == Settings { host: "db", port: .Some(7) }
+    assert settings("ProxyCommand nc %h %p", "db")?.runs_command
+    assert !settings("ProxyCommand none", "db")?.runs_command
+    // The first of the two counts.
+    assert !settings("ProxyJump a\nProxyCommand nc", "db")?.runs_command && settings("ProxyCommand nc\nProxyJump a", "db")?.jumps.is_empty()
+    assert settings("ProxyJump none\nProxyJump a", "db")?.jumps.is_empty()
+    assert (try settings("ProxyJump a:x", "db")) is .Err(_)
+    assert settings("Port many\nHostName\nUser", "db")? == Settings { host: "db" }
+}
+
+test "marks in values are filled in" {
+    let s = settings("HostName %h.example.com\nUser me\nIdentityFile %d/keys/%r-%h-%%", "db")?
+    assert s.host == "db.example.com" && s.key_files == ["~/keys/me-db.example.com-%"]
+}
+
+test "jump hosts are written like for ssh" {
+    assert jumps(" me@a:22 , ssh://b:7,[::1]:8, fe80::1 ")? == [Jump { host: "a", user: "me", port: .Some(22) }, Jump { host: "b", port: .Some(7) }, Jump { host: "::1", port: .Some(8) }, Jump { host: "fe80::1" }]
+    assert jumps("")?.is_empty() && jumps("none")?.is_empty()
+    for bad in ["a,,b", "a:0", "a:x", "@a", "a b", "me@", "[::1"] { assert (try jumps(bad)) is .Err(Error.Config(_)) }
+}
+
+test "other files are included where they are named" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.join("home")?
+        std.sys.Fs.make_dir_all("${home}/.ssh/conf.d")?
+        std.sys.Fs.write_atomic("${home}/.ssh/conf.d/b.conf", std.bytes.of_str("Host b\nUser bob"))?
+        std.sys.Fs.write_atomic("${home}/.ssh/conf.d/a.conf", std.bytes.of_str("Host a\nUser ann"))?
+        std.sys.Fs.write_atomic("${home}/.ssh/config", std.bytes.of_str("Host c\nInclude conf.d/*.conf ~/.ssh/missing\nUser cat\nInclude config"))?
+        let text = user_config(home)?
+        // After an included file, the block before it goes on.
+        assert [settings(text, name)?.user.clone() for name in ["a", "b", "c"]] == ["ann", "bob", "cat"]
+        assert settings(user_config("${home}/none")?, "a")? == Settings { host: "a" }
+    }
+}

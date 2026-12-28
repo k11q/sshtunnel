@@ -15,7 +15,7 @@ Add this to `package.blood`, then run `blood pkg lock`.
 
 ```blood
 deps: [
-    Dep { name: "sshtunnel", source: .Git { url: "https://github.com/k11q/sshtunnel.git", tag: "v0.1.1" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] }
+    Dep { name: "sshtunnel", source: .Git { url: "https://github.com/k11q/sshtunnel.git", tag: "v0.2.0" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] }
 ]
 ```
 
@@ -35,6 +35,10 @@ fn count_users() -> u64
 - `with` opens a tunnel, runs your code in another task, and closes the tunnel afterwards. `problem`
   says what went wrong with the tunnel meanwhile.
 - `open`, `Tunnel.run` and `Tunnel.stopper` do the same in steps, for a tunnel that stays open.
+- `Config.through` goes through a tunnel that is open already, for a server behind another one: put one
+  `with` inside the work of the other. Each server has to prove its own name.
+- `settings(user_config(home)?, "db")?` tells what `~/.ssh/config` says about the server `db`: its real
+  name, user, port, keys, agent and the servers on the way. `jumps` reads such a list on its own.
 - `Config.for_user` uses the agent, `~/.ssh/id_ed25519` and `~/.ssh/known_hosts` of this person.
   Fill in a `Config` yourself for anything else.
 
@@ -53,7 +57,8 @@ If the other end uses TLS, check its certificate for the real server's name, not
 
 - Logs in with an agent, an Ed25519 key file without a passphrase, or a password. No certificates, no
   one-time codes, and no other kinds of key files: add those keys to your agent.
-- Does not read `~/.ssh/config`.
+- Of `~/.ssh/config`, `Match` is only followed for `all`, `ProxyCommand` is told but not run, and a file
+  that a `Host` block includes counts for every server.
 - Only tunnels: no shell, no files, and no ports on the server's side.
 
 ## Test
