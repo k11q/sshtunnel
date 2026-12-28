@@ -16,18 +16,27 @@ if docker info >/dev/null 2>&1; then
     SSH_AUTH_SOCK=$keys/agent ssh-add -q "$keys/unknown" "$keys/rsa"
     export SSHTUNNEL_TEST_AGENT="$keys/agent"
 
-    server=$(docker run -d --rm -p 127.0.0.1::22 -v "$PWD/testdata:/testdata:ro" alpine:3 sh -c '
-        apk add -q openssh-server socat
+    server=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::24 -p 127.0.0.1::25 -v "$PWD/testdata:/testdata:ro" alpine:3 sh -c '
+        apk add -q openssh-server openssh-server-pam google-authenticator socat
         adduser -D me && echo me:secret | chpasswd 2>/dev/null
         mkdir -p ~me/.ssh /keys && cat /testdata/ed25519.pub /testdata/rsa.pub > ~me/.ssh/authorized_keys
         cp /testdata/ed25519 /testdata/rsa /testdata/ecdsa /keys && chmod 600 /keys/*
         socat TCP-LISTEN:7,fork,reuseaddr EXEC:cat &
         socat -U TCP-LISTEN:8,fork,reuseaddr EXEC:"head -c 20000000 /dev/zero" &
+        # Its emergency codes are easier than codes that change with the time.
+        { printf "JBSWY3DPEHPK3PXP\n\" TOTP_AUTH\n"; yes 12345678 | head -n 200; } > ~me/.google_authenticator
+        chown me ~me/.google_authenticator && chmod 600 ~me/.google_authenticator
+        printf "account required pam_permit.so\nsession required pam_permit.so\nauth required pam_google_authenticator.so\n" > /etc/pam.d/code
+        { echo "auth required pam_unix.so"; cat /etc/pam.d/code; } > /etc/pam.d/both
+        extra() { /usr/sbin/sshd.pam -h /keys/ed25519 -o UsePAM=yes -o PerSourcePenalties=no "$@"; }
+        extra -p 23 -o PAMServiceName=both -o PasswordAuthentication=no
+        extra -p 24 -o PAMServiceName=code -o AuthenticationMethods=publickey,keyboard-interactive
+        /usr/sbin/sshd -h /keys/ed25519 -p 25 -o PerSourcePenalties=no -o AuthenticationMethods=publickey,password
         exec /usr/sbin/sshd -D -e -h /keys/ed25519 -h /keys/ecdsa -h /keys/rsa \
             -o AllowTcpForwarding=yes -o RekeyLimit=4M -o MaxAuthTries=20 -o PerSourcePenalties=no')
     until docker logs "$server" 2>&1 | grep -q 'Server listening'; do sleep 0.3; done
-    port=$(docker port "$server" 22/tcp)
-    export SSHTUNNEL_TEST_PORT="${port##*:}"
+    port() { docker port "$server" "$1/tcp" | sed 's/.*://'; }
+    export SSHTUNNEL_TEST_PORT="$(port 22)" SSHTUNNEL_TEST_CODE_PORT="$(port 23)" SSHTUNNEL_TEST_KEY_CODE_PORT="$(port 24)" SSHTUNNEL_TEST_KEY_PASSWORD_PORT="$(port 25)"
 else
     echo "Docker is not running, so the tests with a real server are skipped."
 fi

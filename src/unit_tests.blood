@@ -229,3 +229,27 @@ test "both sides choose the same" {
 test "text from a server cannot control a terminal" {
     assert plain("a\x1b[31m\nb\u{9b}é") == "a [31m b é"
 }
+
+test "a password only answers questions for a password" {
+    for yes in ["Password: ", "(me@host) Password:", "me's password:"] { assert asks_password(yes) }
+    for no in ["Verification code: ", "One-time password (OATH) for `me': ", "OTP Password:", "Token password:", "Duo passcode:", "", "Enter PIN:"] { assert !asks_password(no) }
+}
+
+test "questions of a server are read, and answers are only sent for them" {
+    let ask = std.bytes.Bytes.new()
+    ask.push_byte(60)
+    for t in ["name", "read this", ""] { push_text(mut ask, t) }
+    ask.push_u32_be(2)
+    push_text(mut ask, "Password: ")
+    ask.push_byte(0)
+    push_text(mut ask, "Code\u{1b}[2J: ")
+    ask.push_byte(1)
+    assert questions(ask.view_of().to_vec())? == ["Password:", "Code [2J:"]
+    // A count that is not true.
+    let bad = std.bytes.Bytes.new()
+    bad.push_byte(60)
+    for t in ["", "", ""] { push_text(mut bad, t) }
+    bad.push_u32_be(4000000000)
+    assert (try questions(bad.view_of().to_vec())) is .Err(Error.Protocol(_))
+    assert (try questions([53])) is .Err(Error.Protocol(_))
+}

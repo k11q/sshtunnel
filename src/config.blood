@@ -19,6 +19,9 @@ namespace sshtunnel
     pub key_files: Vec<str> = []
     /// Tried last.
     pub password: Option<str> = .None
+    /// The answer to what else the server asks, such as a code that is good only once. Without it, that fails with
+    /// `Error.Asks`.
+    pub code: Option<str> = .None
     /// How long to wait for each answer while connecting. Later, after this much silence, the server is
     /// asked whether it is still there.
     pub timeout_ms: u64 = 10000

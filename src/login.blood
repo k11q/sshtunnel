@@ -1,4 +1,4 @@
-/// Logs in with keys or a password (RFC 4252).
+/// Logs in with keys, a password or a code (RFC 4252).
 namespace sshtunnel
 
 const SERVICE_REQUEST: u8 = 5
@@ -7,7 +7,10 @@ const AUTH_REQUEST: u8 = 50
 const AUTH_FAILURE: u8 = 51
 const AUTH_SUCCESS: u8 = 52
 const AUTH_BANNER: u8 = 53
-const AUTH_KEY_OK: u8 = 60
+/// Also says that a key would be accepted.
+const INFO_REQUEST: u8 = 60
+const INFO_RESPONSE: u8 = 61
+const MAX_QUESTIONS: u64 = 10
 
 fn Session.login(mut s: Session, config: Config) needs { std.sys.Net, std.sys.Unix, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let ask = std.bytes.Bytes.new()
@@ -19,29 +22,100 @@ fn Session.login(mut s: Session, config: Config) needs { std.sys.Net, std.sys.Un
     // Why a key could not be used, for when nothing else works.
     let problem = ""
     let tried: u64 = 0
+    // How the server lets someone log in, once it has said so.
+    let ways: Vec<str> = []
+    // It accepted a key, and wants more.
+    let half = false
     if config.agent is .Some(path) {
         // Without a running agent, other ways may still work.
         for key in agent_keys(path) ?? [] {
             tried += 1
-            if s.login_with(config.user, key, .Agent(path.clone()))? { return }
+            match s.login_with(config.user, key, .Agent(path.clone()))? { .In => return, .Refused { next, partly } => { ways = next; half = partly }, .Asks(_) => {} }
+            if half { break }
         }
     }
     for path in config.key_files {
+        if half { break }
         let .Some(text) = read_file(path)? else { continue }
         let key = try { read_user_key(text, path)? } catch { e => { problem = " ${e.message()}"; continue } }
         tried += 1
-        if s.login_with(config.user, key.public, .File(key.clone()))? { return }
+        match s.login_with(config.user, key.public, .File(key.clone()))? { .In => return, .Refused { next, partly } => { ways = next; half = partly }, .Asks(_) => {} }
     }
-    if config.password is .Some(password) {
+    let password = if config.password is .None && half && !ways.contains(INTERACTIVE) { config.code.clone() } else { config.password.clone() }
+    if password is .None && !half { fail Error.Auth(if tried == 0 { "There is no key to log in to the SSH server with.${problem}" } else { "The SSH server did not accept any of the ${tried} keys tried for ${config.user}.${problem}" }) }
+    if password is .Some(text) && (ways.is_empty() || ways.contains("password")) {
         let out = request(config.user, "password")
         out.push_byte(0)
-        push_text(mut out, password)
+        push_text(mut out, text)
         s.packets.push(out.view_of())?
         out.zeroize()
-        if s.login_reply()? == AUTH_SUCCESS { return }
-        fail Error.Auth("The SSH server did not accept the password of ${config.user}.")
+        match s.login_reply()? { .In => return, .Refused { next, .. } => ways = next, .Asks(message) => fail unexpected(message[0]) }
     }
-    fail Error.Auth(if tried == 0 { "There is no key to log in to the SSH server with.${problem}" } else { "The SSH server did not accept any of the ${tried} keys tried for ${config.user}.${problem}" })
+    if ways.contains(INTERACTIVE) { s.answer_questions(config)?; return }
+    fail if password is .None { Error.Asks { prompt: "Password of ${config.user}:" } } else { wrong_password(config.user) }
+}
+
+const INTERACTIVE: str = "keyboard-interactive"
+
+priv fn wrong_password(user: str) -> Error { .Auth("The SSH server did not accept the password of ${user}.") }
+
+/// Answers what the server wants to know, with the password and the code (RFC 4256).
+priv fn Session.answer_questions(mut s: Session, config: Config) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let ask = request(config.user, INTERACTIVE)
+    push_text(mut ask, "")
+    push_text(mut ask, "")
+    s.packets.push(ask.view_of())?
+    let (password, code) = (config.password.clone(), config.code.clone())
+    // Each answer is given once, so this ends.
+    let last = if password is .Some(_) { wrong_password(config.user) } else { Error.Auth("The SSH server did not let ${config.user} in.") }
+    for _ in 0..MAX_QUESTIONS {
+        let message = match s.login_reply()? { .In => return, .Refused { .. } => fail last, .Asks(message) => message }
+        let answers = std.bytes.Bytes.new()
+        let prompts = questions(move message)?
+        for prompt in prompts {
+            if asks_password(prompt) && config.password is .Some(_) {
+                let .Some(text) = std.mem.replace(mut password, .None) else { fail wrong_password(config.user) }
+                push_text(mut answers, text)
+                last = wrong_password(config.user)
+            } else {
+                let .Some(text) = std.mem.replace(mut code, .None) else { fail Error.Asks { prompt: prompt.clone() } }
+                push_text(mut answers, text)
+                last = Error.Auth("The SSH server did not accept the code of ${config.user}.")
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_byte(INFO_RESPONSE)
+        out.push_u32_be(prompts.len().to_u32())
+        out.push_bytes(answers.view_of())
+        s.packets.push(out.view_of())?
+        out.zeroize()
+        answers.zeroize()
+    }
+    fail Error.Protocol("The SSH server asks too many questions.")
+}
+
+/// What the server asks in `message`, safe to show.
+fn questions(move message: Vec<u8>) -> Vec<str> fails { Error } {
+    let r = Reader { data: message }
+    let kind = r.byte()?
+    if kind != INFO_REQUEST { fail unexpected(kind) }
+    for _ in 0..3 { let _ = r.bytes()? }
+    let count = r.number()?.to_u64()
+    if count > MAX_QUESTIONS { fail Error.Protocol("The SSH server asks too many questions.") }
+    let out: Vec<str> = []
+    for _ in 0..count {
+        out.push(std.text.trim(plain(r.text()?)).clone())
+        let _ = r.byte()?
+    }
+    out
+}
+
+/// Whether `prompt` wants the usual password, and not one that is good only once.
+fn asks_password(prompt: str) -> bool {
+    let low = std.text.lower(prompt)
+    if !low.contains("password") { return false }
+    for once in ["one-time", "one time", "otp", "code", "token"] { if low.contains(once) { return false } }
+    true
 }
 
 priv fn request(user: str, method: str) -> std.bytes.Bytes {
@@ -53,20 +127,38 @@ priv fn request(user: str, method: str) -> std.bytes.Bytes {
     out
 }
 
-/// The kind of the server's answer.
-priv fn Session.login_reply(mut s: Session) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let kind = AUTH_BANNER
-    while kind == AUTH_BANNER { kind = s.read()?[0] }
-    if kind != AUTH_FAILURE && kind != AUTH_SUCCESS && kind != AUTH_KEY_OK { fail unexpected(kind) }
-    kind
+/// What the server says to an attempt.
+priv enum Answer {
+    In
+    /// `partly` means that this was right, but not enough. `next` is how to go on.
+    Refused { next: Vec<str>, partly: bool }
+    /// A message whose meaning depends on the way to log in.
+    Asks(Vec<u8>)
+}
+
+priv fn Session.login_reply(mut s: Session) -> Answer needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    loop {
+        let message = s.read()?
+        match message[0] {
+            AUTH_BANNER => {}
+            AUTH_SUCCESS => return .In
+            AUTH_FAILURE => {
+                let r = Reader { data: message, at: 1 }
+                let next = r.names()?
+                return .Refused { next, partly: r.byte()? != 0 }
+            }
+            INFO_REQUEST => return .Asks(message)
+            _ => fail unexpected(message[0])
+        }
+    }
 }
 
 /// What can sign for a key: an agent's socket or a key file.
 priv enum Signer { Agent(str), File(UserKey) }
 
-/// Whether the server let the user in with the key `public`. It signs only if the server would accept
+/// Tries the key `public`. It signs only if the server would accept
 /// the key, because an agent may ask the user.
-priv fn Session.login_with(mut s: Session, user: str, public: [u8], signer: Signer) -> bool
+priv fn Session.login_with(mut s: Session, user: str, public: [u8], signer: Signer) -> Answer
     needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let r = Reader { data: std.slice.to_vec(public) }
     let kind = r.text()?
@@ -74,14 +166,15 @@ priv fn Session.login_with(mut s: Session, user: str, public: [u8], signer: Sign
     let name = if kind == "ssh-rsa" { "rsa-sha2-512" } else { kind }
     let ask = key_request(user, name, public, false)
     s.packets.push(ask.view_of())?
-    if s.login_reply()? != AUTH_KEY_OK { return false }
+    let first = s.login_reply()?
+    if !(first is .Asks(_)) { return first }
     let real = key_request(user, name, public, true)
     let signed = std.bytes.Bytes.new()
     push_sized(mut signed, s.id)
     signed.push_bytes(real.view_of())
     push_sized(mut real, match signer { .Agent(path) => agent_sign(path, public, signed.view_of())?, .File(key) => key.sign(signed.view_of()) })
     s.packets.push(real.view_of())?
-    s.login_reply()? == AUTH_SUCCESS
+    s.login_reply()?
 }
 
 priv fn key_request(user: str, name: str, public: [u8], signed: bool) -> std.bytes.Bytes {

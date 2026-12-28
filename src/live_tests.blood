@@ -220,3 +220,32 @@ test "a server behind another one is reached, and has to prove its own name" {
 priv fn problem_behind(config: Config) -> Option<Error> needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     try { let same = with(config) { port => echo(port, 100000, 6) }?.value; if same { .None } else { .Some(.Io("The echo was wrong.")) } } catch { e => .Some(e) }
 }
+
+/// `config` for the server at another port of the same computer.
+priv fn at_port(config: Config, name: str) -> Config needs { std.sys.Env } {
+    let port = ((std.sys.Env.var(name) ?? "0").parse_u64() ?? 0).to_u16()
+    Config { port, known_hosts: config.known_hosts.replace("]:${config.port} ", "]:${port} "), ..config.clone() }
+}
+
+// One test, because each code that was used changes the same file on the server.
+test "a server that wants a code asks for it" {
+    provide { std.sys.Host } {
+        let .Some(config) = server("ed25519")? else { return }
+        // This one wants a password and then a code.
+        let both = Config { password: .Some("secret"), ..at_port(config, "SSHTUNNEL_TEST_CODE_PORT") }
+        assert log_in(both) == .Some(.Asks { prompt: "Verification code:" })
+        assert log_in(Config { code: .Some("12345678"), ..both.clone() }) == .None
+        assert log_in(Config { code: .Some("87654321"), ..both.clone() }) == .Some(.Auth("The SSH server did not accept the code of me."))
+        // This one wants a key and then a code.
+        let keyed = Config { key_files: ["testdata/ed25519"], ..at_port(config, "SSHTUNNEL_TEST_KEY_CODE_PORT") }
+        assert log_in(keyed) == .Some(.Asks { prompt: "Verification code:" })
+        assert log_in(Config { code: .Some("12345678"), ..keyed.clone() }) == .None
+        assert log_in(Config { key_files: [], ..keyed.clone() }) is .Some(.Auth(_))
+        // And this one a key and then a password.
+        let last = Config { key_files: ["testdata/ed25519"], ..at_port(config, "SSHTUNNEL_TEST_KEY_PASSWORD_PORT") }
+        assert log_in(last) == .Some(.Asks { prompt: "Password of me:" })
+        assert log_in(Config { code: .Some("secret"), ..last.clone() }) == .None
+        assert log_in(Config { password: .Some("secret"), ..last.clone() }) == .None
+        assert log_in(Config { password: .Some("wrong"), ..last.clone() }) == .Some(.Auth("The SSH server did not accept the password of me."))
+    }
+}
