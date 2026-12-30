@@ -161,14 +161,16 @@ priv fn Tunnel.accept(mut t: Tunnel) needs { std.sys.Net } fails { Error } {
     t.next_id += 1
     let ask = std.bytes.Bytes.new()
     ask.push_byte(OPEN)
-    push_text(mut ask, if t.command is .Some(_) { "session" } else { "direct-tcpip" })
+    let to_socket = t.to_host.starts_with("/")
+    push_text(mut ask, if t.command is .Some(_) { "session" } else if to_socket { "direct-streamlocal@openssh.com" } else { "direct-tcpip" })
     ask.push_u32_be(c.id)
     ask.push_u32_be(WINDOW.to_u32())
     ask.push_u32_be(MAX_DATA.to_u32())
     if t.command is .None {
         push_text(mut ask, t.to_host)
-        ask.push_u32_be(t.to_port.to_u32())
-        push_text(mut ask, "127.0.0.1")
+        if !to_socket { ask.push_u32_be(t.to_port.to_u32()) }
+        // OpenSSH ignores who asks for a socket.
+        push_text(mut ask, if to_socket { "" } else { "127.0.0.1" })
         ask.push_u32_be(0)
     }
     t.channels.push_linear(move c)
@@ -308,7 +310,7 @@ priv fn Tunnel.receive(mut t: Tunnel, move message: Vec<u8>) fails { Error } {
             if kind == OPEN_FAILURE {
                 let _ = r.number()?
                 let reason = plain(r.text()?)
-                t.refused = .Some(if t.command is .Some(_) { "The SSH server does not run commands: ${reason}" } else { "The SSH server could not connect to ${t.to_host}:${t.to_port}: ${reason}" })
+                t.refused = .Some(if t.command is .Some(_) { "The SSH server does not run commands: ${reason}" } else { "The SSH server could not connect to ${t.to_host}${if t.to_host.starts_with("/") { "" } else { ":${t.to_port}" }}: ${reason}" })
             }
             if t.channels[at].receive(kind, mut r, mut t.session.packets)? is .Some(said) { t.refused = .Some(said) }
             if kind == OPEN_CONFIRM && t.command is .Some(command) && t.channels[at].peer is .Some(peer) {

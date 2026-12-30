@@ -37,6 +37,7 @@ fn count_users() -> u64
 - `open`, `Tunnel.run` and `Tunnel.stopper` do the same in steps, for a tunnel that stays open.
 - `Config.through` goes through a tunnel that is open already, for a server behind another one: put one
   `with` inside the work of the other. Each server has to prove its own name.
+- A `to_host` that is a full path, such as `/run/postgresql/.s.PGSQL.5432`, is a Unix socket on the SSH server.
 - With `Config.command`, each connection to the port runs a command on the SSH server instead, such as `cat file`, and
   gets what it prints. Any program on this computer can do that while the tunnel is open, so let the command ask for
   a secret first if that matters.

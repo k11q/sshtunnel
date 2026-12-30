@@ -22,6 +22,7 @@ if docker info >/dev/null 2>&1; then
         mkdir -p ~me/.ssh /keys && cat /testdata/ed25519.pub /testdata/rsa.pub /testdata/locked_ecdsa.pub /testdata/locked_rsa.pub /testdata/pkcs1.pub > ~me/.ssh/authorized_keys
         cp /testdata/ed25519 /testdata/rsa /testdata/ecdsa /keys && chmod 600 /keys/*
         socat TCP-LISTEN:7,fork,reuseaddr EXEC:cat &
+        socat UNIX-LISTEN:/tmp/echo.sock,fork,mode=777 EXEC:cat &
         socat -U TCP-LISTEN:8,fork,reuseaddr EXEC:"head -c 20000000 /dev/zero" &
         # Its emergency codes are easier than codes that change with the time.
         { printf "JBSWY3DPEHPK3PXP\n\" TOTP_AUTH\n"; yes 12345678 | head -n 200; } > ~me/.google_authenticator

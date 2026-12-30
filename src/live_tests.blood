@@ -7,7 +7,7 @@ priv fn server(kind: str) -> Option<Config> needs { std.sys.Env, std.sys.Fs, std
     let .Some(port) = std.sys.Env.var("SSHTUNNEL_TEST_PORT") else { std.r#test.skip("no test server"); return .None }
     let hosts = ""
     for file in ["ed25519", "ecdsa", "rsa"] { if file.starts_with(kind) { hosts.push("[127.0.0.1]:${port} ${testdata("${file}.pub")?}") } }
-    .Some(Config { host: "127.0.0.1", port: (port.parse_u64() ?? 0).to_u16(), user: "me", to_host: "127.0.0.1", to_port: 7, known_hosts: hosts })
+    .Some(Config { host: "127.0.0.1", port: (port.parse_u64() ?? 0).to_u16(), user: std.sys.Env.var("SSHTUNNEL_TEST_USER") ?? "me", to_host: "127.0.0.1", to_port: 7, known_hosts: hosts })
 }
 
 test "every kind of server key is checked" {
@@ -286,5 +286,16 @@ test "key files of every kind are accepted" {
         // Another way can still be right.
         config.password = .Some("secret")
         assert with(config) { port => echo(port, 10, 1) }?.value
+    }
+}
+
+test "a tunnel leads to a socket on the server" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let .Some(config) = server("ed25519")? else { return }
+        let to = Config { key_files: ["testdata/ed25519"], to_host: "/tmp/echo.sock", to_port: 0, ..config }
+        let done = with(to) { port => echo(port, 300000, 3) && echo(port, 10, 5) }?
+        assert done.value && done.problem is .None
+        let missing = with(Config { to_host: "/tmp/no.sock", ..to }) { port => echo(port, 10, 1) }?
+        assert !missing.value && missing.problem is .Some(why) && why.contains("could not connect to /tmp/no.sock: ")
     }
 }
