@@ -19,7 +19,7 @@ if docker info >/dev/null 2>&1; then
     server=$(docker run -d --rm -p 127.0.0.1::22 -p 127.0.0.1::23 -p 127.0.0.1::24 -p 127.0.0.1::25 -v "$PWD/testdata:/testdata:ro" alpine:3 sh -c '
         apk add -q openssh-server openssh-server-pam google-authenticator socat
         adduser -D me && echo me:secret | chpasswd 2>/dev/null
-        mkdir -p ~me/.ssh /keys && cat /testdata/ed25519.pub /testdata/rsa.pub > ~me/.ssh/authorized_keys
+        mkdir -p ~me/.ssh /keys && cat /testdata/ed25519.pub /testdata/rsa.pub /testdata/locked_ecdsa.pub /testdata/locked_rsa.pub /testdata/pkcs1.pub > ~me/.ssh/authorized_keys
         cp /testdata/ed25519 /testdata/rsa /testdata/ecdsa /keys && chmod 600 /keys/*
         socat TCP-LISTEN:7,fork,reuseaddr EXEC:cat &
         socat -U TCP-LISTEN:8,fork,reuseaddr EXEC:"head -c 20000000 /dev/zero" &

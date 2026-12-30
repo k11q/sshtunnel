@@ -1,0 +1,107 @@
+/// How `ssh-keygen` makes a key from a passphrase: PBKDF2 with bcrypt instead of HMAC. Bcrypt is Blowfish with a slow start
+/// (Provos and Mazières, 1999), and Blowfish starts with the digits of pi (Schneier, 1993).
+namespace sshtunnel
+
+/// The 18 numbers for the rounds, and behind them four tables with 256 each.
+priv struct Blowfish { priv words: Vec<u32> }
+
+const ROUND_WORDS: u64 = 18
+const ALL_WORDS: u64 = 1042
+
+/// arctan(1/x), as a number with `bits` bits behind the point.
+priv fn arctan(x: u64, bits: u64) -> std.bigint.BigInt {
+    let square = std.bigint.BigInt.from_u64(x * x)
+    let term = std.bigint.BigInt.one().shl(bits).div(std.bigint.BigInt.from_u64(x)) ?? std.bigint.BigInt.zero()
+    let (sum, k) = (term.clone(), 1u64)
+    while !term.is_zero() {
+        term = term.div(square) ?? std.bigint.BigInt.zero()
+        k += 2
+        let next = term.div(std.bigint.BigInt.from_u64(k)) ?? std.bigint.BigInt.zero()
+        sum = if k % 4 == 3 { sum.sub(next) } else { sum.add(next) }
+    }
+    sum
+}
+
+/// The digits of pi after the point, from Machin's formula: 16 arctan(1/5) - 4 arctan(1/239).
+priv fn pi_words() -> Vec<u32> {
+    // Some more bits, because each step cuts off a little.
+    let bits = ALL_WORDS * 32 + 64
+    let pi = arctan(5, bits).mul(std.bigint.BigInt.from_u64(16)).sub(arctan(239, bits).mul(std.bigint.BigInt.from_u64(4)))
+    let bytes = std.enc.hex_decode_vec("0${pi.shr(64).to_str_radix(16)}") ?? []
+    // The first byte is the 3.
+    [(bytes[4 * i + 1].to_u32() << 24) | (bytes[4 * i + 2].to_u32() << 16) | (bytes[4 * i + 3].to_u32() << 8) | bytes[4 * i + 4].to_u32() for i in 0..ALL_WORDS]
+}
+
+priv fn Blowfish.encrypt(b: Blowfish, left: u32, right: u32) -> (u32, u32) {
+    let (l, r) = (left, right)
+    for i in 0..16u64 {
+        l = l ^ b.words[i]
+        let f = b.words[18 + (l >> 24).to_u64()].wrapping_add(b.words[274 + ((l >> 16) & 255).to_u64()])
+        f = (f ^ b.words[530 + ((l >> 8) & 255).to_u64()]).wrapping_add(b.words[786 + (l & 255).to_u64()])
+        r = r ^ f
+        let other = l
+        l = r
+        r = other
+    }
+    (r ^ b.words[17], l ^ b.words[16])
+}
+
+/// Reads four bytes at a time, and starts again at the end.
+priv fn next_word(data: [u8], mut at: u64) -> u32 requires data.len > 0 {
+    let out: u32 = 0
+    for _ in 0..4 { out = (out << 8) | data[at].to_u32(); at = (at + 1) % data.len }
+    out
+}
+
+/// Mixes `key` into the numbers, and `salt` if there is one.
+priv fn Blowfish.expand(mut b: Blowfish, key: [u8], salt: [u8]) requires key.len > 0 {
+    let at: u64 = 0
+    for i in 0..ROUND_WORDS { b.words[i] = b.words[i] ^ next_word(key, mut at) }
+    let (l, r): (u32, u32) = (0, 0)
+    at = 0
+    for i in 0..ALL_WORDS / 2 {
+        if salt.len > 0 { l = l ^ next_word(salt, mut at); r = r ^ next_word(salt, mut at) }
+        let (left, right) = b.encrypt(l, r)
+        l = left
+        r = right
+        b.words[2 * i] = l
+        b.words[2 * i + 1] = r
+    }
+}
+
+/// Bcrypt as this needs it: 32 bytes from two hashes.
+priv fn bcrypt_hash(start: Blowfish, pass: [u8], salt: [u8]) -> Vec<u8> requires pass.len > 0 && salt.len > 0 {
+    let b = Blowfish { words: start.words.clone() }
+    b.expand(pass, salt)
+    for _ in 0..64 { b.expand(salt, []); b.expand(pass, []) }
+    let text = std.bytes.of_str("OxychromaticBlowfishSwatDynamite")
+    let at: u64 = 0
+    let words = [next_word(text, mut at) for _ in 0..8]
+    for _ in 0..64 { for i in 0..4u64 { let (l, r) = b.encrypt(words[2 * i], words[2 * i + 1]); words[2 * i] = l; words[2 * i + 1] = r } }
+    let out: Vec<u8> = []
+    // The lowest byte first here.
+    for w in words { for shift in [0u32, 8, 16, 24] { out.push(((w >> shift) & 255).to_u8()) } }
+    out
+}
+
+/// `len` bytes for `pass`. More `rounds` take longer.
+fn bcrypt_pbkdf(pass: [u8], salt: [u8], rounds: u32, len: u64) -> Vec<u8> requires pass.len > 0 && salt.len > 0 && len > 0 {
+    let start = Blowfish { words: pi_words() }
+    let pass = std.crypto.sha512(pass)
+    let blocks = (len + 31) / 32
+    let out: Vec<u8> = [0 for _ in 0..len]
+    for block in 1..blocks + 1 {
+        let numbered = std.bytes.Bytes.new()
+        numbered.push_bytes(salt)
+        numbered.push_u32_be(block.to_u32())
+        let last = bcrypt_hash(start, pass, std.crypto.sha512(numbered.view_of()))
+        let sum = last.clone()
+        for _ in 1..rounds {
+            last = bcrypt_hash(start, pass, std.crypto.sha512(last))
+            for i in 0..32u64 { sum[i] = sum[i] ^ last[i] }
+        }
+        // The blocks are mixed: each gives every so many bytes.
+        for i in 0..32u64 { let to = i * blocks + block - 1; if to < len { out[to] = sum[i] } }
+    }
+    out
+}

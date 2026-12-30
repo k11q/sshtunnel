@@ -26,7 +26,7 @@ priv fn play(move fd: std.os.Fd, lie: Lie) needs { std.sys.Net, std.sys.Poll, st
         push_text(mut public, "ssh-ed25519")
         push_sized(mut public, other)
         let _ = s.read()?
-        let _ = s.play_exchange(version, UserKey { public: public.into_vec(), seed: [9; 32] }, id, lie)?
+        let _ = s.play_exchange(version, UserKey.ed25519(public.into_vec(), [9; 32]), id, lie)?
     } else {
         // Accepts any login.
         let _ = s.read()?
@@ -61,7 +61,7 @@ priv fn Session.play_exchange(mut s: Session, version: str, key: UserKey, id: Ve
     reply.push_byte(ECDH_REPLY)
     push_sized(mut reply, key.public)
     push_sized(mut reply, point)
-    push_sized(mut reply, key.sign(if lie == .WrongSignature { [0; 32] } else { hash }))
+    push_sized(mut reply, key.sign(if lie == .WrongSignature { [0; 32] } else { hash })?)
     s.packets.push(reply.view_of())?
     s.packets.push([NEWKEYS])?
     let name = if id.is_empty() { std.slice.to_vec(hash) } else { id.clone() }

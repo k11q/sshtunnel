@@ -1,0 +1,154 @@
+/// Private keys in files: those of `ssh-keygen` (PROTOCOL.key in OpenSSH), also with a passphrase, and RSA keys in the
+/// older kinds of PEM files (RFC 8017, appendix A.1.2, and RFC 5958).
+namespace sshtunnel
+
+/// A user's key. `public` is as the server knows it.
+struct UserKey { public: Vec<u8>, priv secret: Secret }
+
+priv enum Secret { Ed25519([u8; 32]), P256([u8; 32]), Rsa(RsaKey) }
+
+fn UserKey.sign(k: UserKey, message: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let (name, signature): (str, Vec<u8>) = match k.secret {
+        .Ed25519(seed) => ("ssh-ed25519", std.slice.to_vec(std.crypto.ed25519_sign_bytes(seed, message)))
+        .P256(d) => ("ecdsa-sha2-nistp256", ecdsa_signature(move tls.ecdsa_p256_sign(d, std.crypto.sha256(message)))?)
+        // Never with SHA-1, which the name `ssh-rsa` stands for.
+        .Rsa(key) => ("rsa-sha2-512", rsa_sign(key, message)?)
+    }
+    let out = std.bytes.Bytes.new()
+    push_text(mut out, name)
+    push_sized(mut out, signature)
+    out.into_vec()
+}
+
+fn UserKey.ed25519(public: Vec<u8>, seed: [u8; 32]) -> UserKey { UserKey { public: public.clone(), secret: .Ed25519(seed) } }
+
+/// The two numbers of a signature that `tls` made.
+priv fn ecdsa_signature(move der: Vec<u8>) -> Vec<u8> fails { Error } {
+    let r = Der { data: der }
+    r.enter(0x30)?
+    let out = std.bytes.Bytes.new()
+    for _ in 0..2 { push_big(mut out, r.integer()?) }
+    out.into_vec()
+}
+
+/// Reads a private key file. `name` is only for errors.
+fn read_user_key(file: str, name: str, passphrase: Option<str> = .None) -> UserKey fails { Error } {
+    try {
+        if pem(file, "OPENSSH PRIVATE KEY") is .Some(data) { return own_key(Reader { data }, name, passphrase)? }
+        if pem(file, "RSA PRIVATE KEY") is .Some(data) { return rsa_key(Der { data })? }
+        if pem(file, "PRIVATE KEY") is .Some(data) { return pkcs8_key(Der { data })? }
+    } catch { Error.Config(m) => fail Error.Config(m), Error.Locked { path, wrong } => fail Error.Locked { path, wrong }, _ => fail unreadable(name) }
+    fail unreadable(name)
+}
+
+priv fn unreadable(name: str) -> Error { .Config("${name} is not a private key that can be read here. Add it with ssh-add instead.") }
+
+/// What is between the lines that name `kind`.
+priv fn pem(file: str, kind: str) -> Option<Vec<u8>> {
+    let (start, end) = ("-----BEGIN ${kind}-----", "-----END ${kind}-----")
+    let from = (try file.find(start)).ok()? + start.len()
+    let to = (try file.find(end)).ok()?
+    if to < from { return .None }
+    let text = file[from..to].clone()
+    base64(text.replace("\n", "").replace("\r", ""))
+}
+
+priv fn own_key(move r: Reader, name: str, passphrase: Option<str>) -> UserKey fails { Error } {
+    if std.text.from_utf8_lossy(r.fixed(15)?) != "openssh-key-v1\0" { fail Error.Protocol("") }
+    let (cipher, kdf) = (r.text()?, r.text()?)
+    let options = Reader { data: r.bytes()? }
+    if r.number()? != 1 { fail Error.Protocol("") }
+    let public = r.bytes()?
+    let secret = r.bytes()?
+    if cipher != "none" {
+        if cipher != "aes256-ctr" || kdf != "bcrypt" { fail Error.Config("${name} is encrypted with ${cipher}, which cannot be read here. Add it with ssh-add instead.") }
+        let .Some(phrase) = passphrase else { fail Error.Locked { path: name.clone(), wrong: false } }
+        let (salt, rounds) = (options.bytes()?, options.number()?)
+        // As many as this take minutes, so nobody chose it.
+        if salt.is_empty() || rounds == 0 || rounds > 10_000 || phrase == "" { fail Error.Locked { path: name.clone(), wrong: phrase != "" } }
+        let key = bcrypt_pbkdf(std.bytes.of_str(phrase), salt, rounds, 48)
+        aes256_ctr(key[0..32], key[32..48], mut secret)
+        key.zeroize()
+    }
+    let s = Reader { data: secret }
+    // Two equal numbers, and then the key.
+    if s.number()? != s.number()? { fail if cipher == "none" { Error.Protocol("") } else { Error.Locked { path: name.clone(), wrong: true } } }
+    match s.text()? {
+        "ssh-ed25519" => {
+            let _ = s.bytes()?
+            let pair = s.bytes()?
+            if pair.len() != 64 { fail Error.Protocol("") }
+            UserKey { public, secret: .Ed25519(array32(pair[0..32])) }
+        }
+        "ecdsa-sha2-nistp256" => {
+            let _ = s.text()?
+            let _ = s.bytes()?
+            UserKey { public, secret: .P256(padded32(s.big()?)?) }
+        }
+        "ssh-rsa" => {
+            let (n, e, d, _, p, q) = (s.big()?, s.big()?, s.big()?, s.big()?, s.big()?, s.big()?)
+            UserKey { public, secret: .Rsa(RsaKey.new(n, e, d, p, q)?) }
+        }
+        _ => fail Error.Protocol("")
+    }
+}
+
+priv fn padded32(number: Vec<u8>) -> [u8; 32] fails { Error } {
+    if number.len() > 32 { fail Error.Protocol("") }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..number.len() { out[32 - number.len() + i] = number[i] }
+    out
+}
+
+/// Reads a small part of DER: numbers in lists.
+priv struct Der { priv data: Vec<u8>, priv at: u64 = 0 }
+
+/// Goes to the content of the next value, which must be of the kind `tag`, and returns its length.
+priv fn Der.enter(mut r: Der, tag: u8) -> u64 fails { Error } {
+    let bad = Error.Protocol("")
+    if r.at + 2 > r.data.len() || r.data[r.at] != tag { fail bad }
+    let len = r.data[r.at + 1].to_u64()
+    r.at += 2
+    if len >= 0x80 {
+        let more = len - 0x80
+        if more == 0 || more > 4 || r.at + more > r.data.len() { fail bad }
+        len = 0
+        for _ in 0..more { len = len * 256 + r.data[r.at].to_u64(); r.at += 1 }
+    }
+    if len > r.data.len() - r.at { fail bad }
+    len
+}
+
+/// A positive number, without zeros in front.
+priv fn Der.integer(mut r: Der) -> Vec<u8> fails { Error } {
+    let end = r.enter(2)?
+    end += r.at
+    while r.at < end && r.data[r.at] == 0 { r.at += 1 }
+    let out = std.slice.to_vec(r.data[r.at..end])
+    r.at = end
+    out
+}
+
+priv fn rsa_key(move r: Der) -> UserKey fails { Error } {
+    r.enter(0x30)?
+    let _ = r.integer()?
+    let (n, e, d, p, q) = (r.integer()?, r.integer()?, r.integer()?, r.integer()?, r.integer()?)
+    let public = std.bytes.Bytes.new()
+    push_text(mut public, "ssh-rsa")
+    push_big(mut public, e)
+    push_big(mut public, n)
+    UserKey { public: public.into_vec(), secret: .Rsa(RsaKey.new(n, e, d, p, q)?) }
+}
+
+/// A key inside of a file that also says what kind it is.
+priv fn pkcs8_key(move r: Der) -> UserKey fails { Error } {
+    r.enter(0x30)?
+    let _ = r.integer()?
+    let about = r.enter(0x30)?
+    let kind = std.slice.to_vec(r.data[r.at..r.at + about])
+    r.at += about
+    let len = r.enter(4)?
+    // The number of RSA, 1.2.840.113549.1.1.1.
+    if kind.len() < 11 || kind[0..11] != [6, 9, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 1, 1, 1] { fail Error.Protocol("") }
+    rsa_key(Der { data: std.slice.to_vec(r.data[r.at..r.at + len]) })?
+}

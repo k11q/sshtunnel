@@ -190,9 +190,8 @@ test "a private key signs for its public key" {
 
 test "a private key that cannot be used says why" {
     provide { std.sys.Host } {
-        assert (try read_user_key(testdata("locked")?, "locked")) is .Err(.Config("locked has a passphrase. Unlock it with ssh-add first."))
         let whole = testdata("ed25519")?
-        for text in ["", testdata("rsa")?, testdata("ed25519.pub")?, whole[0..200].clone(), "-----END OPENSSH PRIVATE KEY----------BEGIN OPENSSH PRIVATE KEY-----"] {
+        for text in ["", testdata("ed25519.pub")?, whole[0..200].clone(), "-----END OPENSSH PRIVATE KEY----------BEGIN OPENSSH PRIVATE KEY-----"] {
             assert (try read_user_key(text, "k")) is .Err(.Config("k is not a private key that can be read here. Add it with ssh-add instead."))
         }
     }
@@ -252,4 +251,32 @@ test "questions of a server are read, and answers are only sent for them" {
     bad.push_u32_be(4000000000)
     assert (try questions(bad.view_of().to_vec())) is .Err(Error.Protocol(_))
     assert (try questions([53])) is .Err(Error.Protocol(_))
+}
+
+test "AES, Blowfish and its key are as everyone else has them" {
+    // FIPS 197, appendix C.3, as the first block of a counter.
+    let zero: Vec<u8> = [0 for _ in 0..16u64]
+    let key: Vec<u8> = [i.to_u8() for i in 0..32u64]
+    aes256_ctr(key, std.enc.hex_decode_vec("00112233445566778899aabbccddeeff")?, mut zero)
+    assert std.enc.hex_str(zero) == "8ea2b7ca516745bfeafc49904b496089"
+    let words = pi_words()
+    // The first and the last ones that Schneier printed.
+    assert words[0] == 0x243f6a88 && words[17] == 0x8979fb1b && words[18] == 0xd1310ba6 && words[1041] == 0x3ac372e6
+}
+
+test "keys of every kind sign for their public keys, also with a passphrase" {
+    provide { std.sys.Host } {
+        for name in ["ecdsa", "rsa", "pkcs1", "locked_ed25519", "locked_ecdsa", "locked_rsa"] {
+            let key = read_user_key(testdata(name)?, name, .Some("open sesame"))?
+            let kind = if name.ends_with("ecdsa") { "ecdsa-sha2-nistp256" } else if name.ends_with("ed25519") { "ssh-ed25519" } else { "rsa-sha2-512" }
+            if key.public != public_key(name)? { std.r#test.fail_msg(name) }
+            for text in ["", "x", "something longer"] { check_signature(kind, key.public, bytes(text), key.sign(bytes(text))?)? }
+        }
+        assert read_user_key(testdata("pkcs8")?, "pkcs8")?.public == public_key("pkcs1")?
+        for (phrase, wrong) in [(Option<str>.None, false), (.Some(""), false), (.Some("open sesam"), true)] {
+            assert (try read_user_key(testdata("locked_rsa")?, "k", phrase)) is .Err(.Locked { path: "k", wrong: w }) && w == wrong
+        }
+        let cut = testdata("pkcs1")?
+        assert (try read_user_key("${cut[0..300]}\n-----END RSA PRIVATE KEY-----", "k")) is .Err(.Config(_))
+    }
 }

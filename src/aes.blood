@@ -1,0 +1,71 @@
+/// AES with a key of 256 bits in counter mode (FIPS 197 and SP 800-38A), only for key files. The time that it takes depends on the
+/// data, so it is not for what goes over a network.
+namespace sshtunnel
+
+/// Multiplies by x in the numbers that AES uses.
+priv fn doubled(b: u8) -> u8 { let n = b.to_u32() << 1; (if n > 255 { n ^ 0x11b } else { n }).to_u8() }
+
+priv fn turned(b: u8, n: u8) -> u8 { (b << n) | (b >> (8 - n)) }
+
+/// The table of AES: one part of each number, with its bits mixed.
+priv fn s_box() -> Vec<u8> {
+    let box: Vec<u8> = [0 for _ in 0..256u64]
+    // `q` is always one part of `p`: this one goes up by three times, and that one down.
+    let (p, q): (u8, u8) = (1, 1)
+    loop {
+        p = p ^ doubled(p)
+        q = q ^ (q << 1)
+        q = q ^ (q << 2)
+        q = q ^ (q << 4)
+        if q >= 0x80 { q = q ^ 0x09 }
+        box[p.to_u64()] = q ^ turned(q, 1) ^ turned(q, 2) ^ turned(q, 3) ^ turned(q, 4) ^ 0x63
+        if p == 1 { break }
+    }
+    box[0] = 0x63
+    box
+}
+
+/// 15 keys of 16 bytes, one after another.
+priv fn round_keys(key: [u8], box: [u8]) -> Vec<u8> requires key.len == 32 && box.len == 256 {
+    let w = std.slice.to_vec(key)
+    let more: u8 = 1
+    for i in 8..60u64 {
+        let t = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]]
+        if i % 8 == 0 { t = [box[t[1].to_u64()] ^ more, box[t[2].to_u64()], box[t[3].to_u64()], box[t[0].to_u64()]]; more = doubled(more) }
+        else if i % 8 == 4 { for k in 0..4u64 { t[k] = box[t[k].to_u64()] } }
+        for k in 0..4u64 { w.push(w[4 * i - 32 + k] ^ t[k]) }
+    }
+    w
+}
+
+priv fn aes_block(keys: [u8], box: [u8], block: [u8]) -> Vec<u8> requires keys.len == 240 && box.len == 256 && block.len == 16 {
+    let s = [block[i] ^ keys[i] for i in 0..16u64]
+    for round in 1..15u64 {
+        // The rows move while the bytes are looked up.
+        let t = [box[s[(i + 4 * (i % 4)) % 16].to_u64()] for i in 0..16u64]
+        if round < 14 {
+            for c in 0..4u64 {
+                let a = [t[4 * c + r] for r in 0..4u64]
+                let all = a[0] ^ a[1] ^ a[2] ^ a[3]
+                for r in 0..4u64 { t[4 * c + r] = a[r] ^ all ^ doubled(a[r] ^ a[(r + 1) % 4]) }
+            }
+        }
+        s = [t[i] ^ keys[16 * round + i] for i in 0..16u64]
+    }
+    s
+}
+
+/// Encrypts or decrypts `data`, which is the same here.
+fn aes256_ctr(key: [u8], counter: [u8], mut data: Vec<u8>) requires key.len == 32 && counter.len == 16 {
+    let box = s_box()
+    let keys = round_keys(key, box)
+    let count = std.slice.to_vec(counter)
+    let at: u64 = 0
+    while at < data.len() {
+        let mask = aes_block(keys, box, count)
+        for i in 0..std.num.min(16, data.len() - at) { data[at + i] = data[at + i] ^ mask[i] }
+        at += 16
+        let i: u64 = 16
+        while i > 0 { i -= 1; count[i] = count[i].wrapping_add(1); if count[i] != 0 { break } }
+    }
+}

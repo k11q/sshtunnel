@@ -21,6 +21,7 @@ fn Session.login(mut s: Session, config: Config) needs { std.sys.Net, std.sys.Un
 
     // Why a key could not be used, for when nothing else works.
     let problem = ""
+    let locked: Option<Error> = .None
     let tried: u64 = 0
     // How the server lets someone log in, once it has said so.
     let ways: Vec<str> = []
@@ -37,11 +38,13 @@ fn Session.login(mut s: Session, config: Config) needs { std.sys.Net, std.sys.Un
     for path in config.key_files {
         if half { break }
         let .Some(text) = read_file(path)? else { continue }
-        let key = try { read_user_key(text, path)? } catch { e => { problem = " ${e.message()}"; continue } }
+        let key = try { read_user_key(text, path, config.passphrase)? } catch { Error.Locked { path, wrong } => { locked = .Some(Error.Locked { path, wrong }); continue }, e => { problem = " ${e.message()}"; continue } }
         tried += 1
         match s.login_with(config.user, key.public, .File(key.clone()))? { .In => return, .Refused { next, partly } => { ways = next; half = partly }, .Asks(_) => {} }
     }
     let password = if config.password is .None && half && !ways.contains(INTERACTIVE) { config.code.clone() } else { config.password.clone() }
+    // Before anything is said about the others, because this one may be right.
+    if password is .None && !half && locked is .Some(e) { fail e.clone() }
     if password is .None && !half { fail Error.Auth(if tried == 0 { "There is no key to log in to the SSH server with.${problem}" } else { "The SSH server did not accept any of the ${tried} keys tried for ${config.user}.${problem}" }) }
     if password is .Some(text) && (ways.is_empty() || ways.contains("password")) {
         let out = request(config.user, "password")
@@ -172,7 +175,7 @@ priv fn Session.login_with(mut s: Session, user: str, public: [u8], signer: Sign
     let signed = std.bytes.Bytes.new()
     push_sized(mut signed, s.id)
     signed.push_bytes(real.view_of())
-    push_sized(mut real, match signer { .Agent(path) => agent_sign(path, public, signed.view_of())?, .File(key) => key.sign(signed.view_of()) })
+    push_sized(mut real, match signer { .Agent(path) => agent_sign(path, public, signed.view_of())?, .File(key) => key.sign(signed.view_of())? })
     s.packets.push(real.view_of())?
     s.login_reply()?
 }

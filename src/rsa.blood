@@ -1,0 +1,89 @@
+/// Signatures with RSA keys (RFC 8017, section 8.2).
+namespace sshtunnel
+
+/// `d` is there twice, for each of the two primes, which makes a signature four times as fast.
+struct RsaKey { priv n: Vec<u8>, priv e: Vec<u8>, priv p: std.bigint.BigInt, priv q: std.bigint.BigInt, priv dp: std.bigint.BigInt, priv dq: std.bigint.BigInt, priv inverse: std.bigint.BigInt }
+
+fn RsaKey.new(n: Vec<u8>, e: Vec<u8>, d: Vec<u8>, p: Vec<u8>, q: Vec<u8>) -> RsaKey fails { Error } {
+    let bad = Error.Config("This RSA key is broken, or not safe to use. Make a new one with ssh-keygen.")
+    let (whole, d, p, q, one) = (big(n), big(d), big(p), big(q), std.bigint.BigInt.one())
+    if !tls.rsa_key_ok(n, e) || p.mul(q) != whole || p <= one || q <= one { fail bad }
+    let (dp, dq) = (rest(d, p.sub(one)), rest(d, q.sub(one)))
+    // Fermat: q to the power of p - 2 is one part of q, in the numbers up to p.
+    let inverse = power(rest(q, p), p.sub(std.bigint.BigInt.from_u64(2)), p)
+    if rest(q.mul(inverse), p) != one { fail bad }
+    RsaKey { n: n.clone(), e: e.clone(), p, q, dp, dq, inverse }
+}
+
+/// A signature with SHA-512, which is checked before it goes to anyone: one with a mistake in it would give the key away.
+fn rsa_sign(k: RsaKey, message: [u8]) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    let n = big(k.n)
+    let hash = std.crypto.sha512(message)
+    // It starts with the number of SHA-512, as DER.
+    let prefix: [u8; 19] = [0x30, 0x51, 0x30, 0x0d, 6, 9, 0x60, 0x86, 0x48, 1, 0x65, 3, 4, 2, 3, 5, 0, 4, 0x40]
+    let padded = std.bytes.Bytes.new()
+    padded.push_byte(1)
+    for _ in 0..k.n.len() - 3 - prefix.len - hash.len { padded.push_byte(0xff) }
+    padded.push_byte(0)
+    padded.push_bytes(prefix)
+    padded.push_bytes(hash)
+    // Someone who measures how long this takes sees the time of another number.
+    let (r, part) = blind(n)?
+    let hidden = rest(big(padded.view_of()).mul(power(r, big(k.e), n)), n)
+    let (a, b) = (power(rest(hidden, k.p), k.dp, k.p), power(rest(hidden, k.q), k.dq, k.q))
+    let h = rest(rest(a.sub(rest(b, k.p)), k.p).add(k.p).mul(k.inverse), k.p)
+    let out = bytes_of(rest(b.add(h.mul(k.q)).mul(part), n), k.n.len())
+    if !((try tls.rsa_pkcs1_verify(k.n, k.e, .Sha512, hash, out)) is .Ok(_)) { fail Error.Protocol("The RSA key did not make a valid signature.") }
+    out
+}
+
+/// A random number below `n`, and one part of it: both multiplied give 1.
+priv fn blind(n: std.bigint.BigInt) -> (std.bigint.BigInt, std.bigint.BigInt) needs { std.sys.Random } fails { Error } {
+    for _ in 0..10 {
+        let r = big(try { std.sys.Random.bytes(32)? } catch { _ => fail Error.Io("There are no random numbers.") })
+        if inverse_of(r, n) is .Some(part) { return (r, part) }
+    }
+    fail Error.Io("There are no random numbers.")
+}
+
+/// Euclid's way to the part of `a` in the numbers up to `n`.
+priv fn inverse_of(a: std.bigint.BigInt, n: std.bigint.BigInt) -> Option<std.bigint.BigInt> {
+    let (r0, r1, s0, s1) = (n.clone(), rest(a, n), std.bigint.BigInt.zero(), std.bigint.BigInt.one())
+    while !r1.is_zero() {
+        let q = (try r0.div(r1)).ok()?
+        let (r2, s2) = (r0.sub(q.mul(r1)), s0.sub(q.mul(s1)))
+        r0 = r1
+        r1 = r2
+        s0 = s1
+        s1 = s2
+    }
+    if r0 != std.bigint.BigInt.one() { return .None }
+    .Some(if s0.is_neg() { s0.add(n) } else { s0 })
+}
+
+/// Four bits of `exponent` at a time.
+priv fn power(base: std.bigint.BigInt, exponent: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt {
+    let few = [std.bigint.BigInt.one(), rest(base, n)].to_vec()
+    for i in 2..16u64 { few.push(rest(few[i - 1].mul(few[1]), n)) }
+    let bytes = bytes_of(exponent, exponent.bit_len() / 8 + 1)
+    let out = std.bigint.BigInt.one()
+    for b in bytes {
+        for digit in [b >> 4, b & 15] {
+            for _ in 0..4 { out = rest(out.mul(out), n) }
+            out = rest(out.mul(few[digit.to_u64()]), n)
+        }
+    }
+    out
+}
+
+/// What is left of `a` after dividing by `n`, which is never zero here.
+priv fn rest(a: std.bigint.BigInt, n: std.bigint.BigInt) -> std.bigint.BigInt { a.rem(n) ?? std.bigint.BigInt.zero() }
+
+priv fn big(bytes: [u8]) -> std.bigint.BigInt { std.bigint.BigInt.parse_radix(std.enc.hex_str(bytes), 16) ?? std.bigint.BigInt.zero() }
+
+/// `len` bytes, the highest first.
+priv fn bytes_of(n: std.bigint.BigInt, len: u64) -> Vec<u8> {
+    let hex = n.to_str_radix(16)
+    let whole = "${"0".repeat((2 * len).saturating_sub(hex.len()))}${hex}"
+    std.enc.hex_decode_vec(whole) ?? []
+}

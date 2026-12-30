@@ -46,7 +46,7 @@ test "a refused login says what was tried" {
         let .Some(config) = server("ed25519")? else { return }
         assert log_in(Config { password: .Some("wrong"), ..config.clone() }) == .Some(.Auth("The SSH server did not accept the password of me."))
         assert log_in(config) == .Some(.Auth("There is no key to log in to the SSH server with."))
-        assert log_in(Config { key_files: ["testdata/locked"], ..config.clone() }) == .Some(.Auth("There is no key to log in to the SSH server with. testdata/locked has a passphrase. Unlock it with ssh-add first."))
+        assert log_in(Config { key_files: ["testdata/locked"], ..config.clone() }) == .Some(.Locked { path: "testdata/locked", wrong: false })
         assert log_in(Config { user: "other", key_files: ["testdata/ed25519"], ..config.clone() }) == .Some(.Auth("The SSH server did not accept any of the 1 keys tried for other."))
     }
 }
@@ -269,5 +269,22 @@ test "a server that wants a code asks for it" {
         assert log_in(Config { code: .Some("secret"), ..last.clone() }) == .None
         assert log_in(Config { password: .Some("secret"), ..last.clone() }) == .None
         assert log_in(Config { password: .Some("wrong"), ..last.clone() }) == .Some(.Auth("The SSH server did not accept the password of me."))
+    }
+}
+
+test "key files of every kind are accepted" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for file in ["rsa", "pkcs1", "locked_ecdsa", "locked_rsa"] {
+            let .Some(config) = server("ed25519")? else { return }
+            config.key_files = ["testdata/${file}"]
+            config.passphrase = .Some("open sesame")
+            assert with(config) { port => echo(port, 10, 1) }?.value
+        }
+        let .Some(config) = server("ed25519")? else { return }
+        config.key_files = ["testdata/locked_rsa"]
+        assert (try with(config) { _ => true }) is .Err(.Locked { path: "testdata/locked_rsa", wrong: false })
+        // Another way can still be right.
+        config.password = .Some("secret")
+        assert with(config) { port => echo(port, 10, 1) }?.value
     }
 }

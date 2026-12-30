@@ -60,8 +60,9 @@ If the other end uses TLS, check its certificate for the real server's name, not
 
 ## Limits
 
-- Logs in with an agent, an Ed25519 key file without a passphrase, a password, or one of these and a code. No
-  certificates, and no other kinds of key files: add those keys to your agent.
+- Logs in with an agent, a key file, a password, or one of these and a code. Key files can be Ed25519, ECDSA with P-256 or
+  RSA, from `ssh-keygen` also with a passphrase (`aes256-ctr`), or RSA as an unencrypted PEM file. No certificates, and
+  no other kinds of keys: add those to your agent.
 - One question for each login, apart from the password.
 - Of `~/.ssh/config`, `Match` is only followed for `all`, `ProxyCommand` is told but not run, and a file
   that a `Host` block includes counts for every server.

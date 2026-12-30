@@ -18,8 +18,10 @@ namespace sshtunnel
     pub known_hosts: str = ""
     /// The socket of a running `ssh-agent`, whose keys are tried first.
     pub agent: Option<str> = .None
-    /// Ed25519 key files without a passphrase. Missing files are skipped.
+    /// Key files: Ed25519, ECDSA with P-256, or RSA. Missing files are skipped.
     pub key_files: Vec<str> = []
+    /// Of the key files. It stays on this computer.
+    pub passphrase: Option<str> = .None
     /// Tried last.
     pub password: Option<str> = .None
     /// The answer to what else the server asks, such as a code that is good only once. Without it, that fails with
@@ -42,7 +44,7 @@ pub fn Config.for_user(user: str, host: str, port: u16, to_host: str, to_port: u
         to_port
         known_hosts: read_file("${home}/.ssh/known_hosts")? ?? ""
         agent: std.sys.Env.var("SSH_AUTH_SOCK")
-        key_files: ["${home}/.ssh/id_ed25519"]
+        key_files: ["${home}/.ssh/id_ed25519", "${home}/.ssh/id_ecdsa", "${home}/.ssh/id_rsa"]
     }
 }
 
