@@ -14,6 +14,9 @@ namespace sshtunnel
     /// Runs this on the SSH server for each connection to the tunnel's port, instead of connecting it to `to_host`. The
     /// connection is what the command reads and writes. The shell of the server takes it apart, so quote it.
     pub command: Option<str> = .None
+    /// Leads each connection to the server that `connect_to` asks for, instead of to `to_host`. Only who knows this key can ask, so
+    /// make it long and random, without a space or a line break.
+    pub key: Option<str> = .None
     /// The text of a `known_hosts` file. Other servers are refused.
     pub known_hosts: str = ""
     /// The socket of a running `ssh-agent`, whose keys are tried first.

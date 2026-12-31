@@ -22,6 +22,8 @@ const MAX_DATA: u64 = 32768
 const MAX_WAITING: u64 = 262144
 /// How much of an error is kept.
 const MAX_SAID: u64 = 1000
+/// The longest request of `connect_to`.
+const MAX_REQUEST: u64 = 1000
 /// How often a server may leave a question without an answer.
 const MAX_UNANSWERED: u64 = 3
 
@@ -35,6 +37,10 @@ const FIRST: u64 = 10
 priv linear struct Channel {
     fd: std.os.Fd
     id: u32
+    to_host: str
+    to_port: u16
+    /// What `connect_to` has sent so far, until that is all.
+    request: Option<std.bytes.Bytes> = .None
     /// The server's number for it, once it has agreed.
     peer: Option<u32> = .None
     /// How much may still be sent to the server, and how much at once.
@@ -67,6 +73,7 @@ pub linear struct Tunnel {
     priv to_host: str
     priv to_port: u16
     priv command: Option<str>
+    priv key: Option<str>
     priv channels: Vec<Channel>
     priv next_id: u32 = 0
     priv refused: Option<str> = .None
@@ -79,6 +86,7 @@ pub linear struct Tunnel {
 /// `run` is called.
 pub fn open(config: Config) -> Tunnel
     needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if config.key is .Some(key) && (key.len() < 16 || key.contains(" ") || key.contains("\n")) { fail Error.Config("The key of a tunnel needs 16 bytes or more, without a space or a line break.") }
     let session = connect(config)?
     errdefer session.close()
     session.login(config)?
@@ -91,7 +99,7 @@ pub fn open(config: Config) -> Tunnel
         errdefer { std.sys.Poll.close(mut poll) ?? () }
         std.sys.Poll.register_fd(mut poll, session.fd.borrow(), std.sys.Token { raw: SERVER }, std.sys.Interest.of(.Readable))?
         std.sys.Poll.register_fd(mut poll, listener.borrow(), std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
-        Tunnel { session, listener, poll, port, to_host: config.to_host.clone(), to_port: config.to_port, command: config.command.clone(), channels: Vec.new_linear<Channel>(), quiet_since: std.sys.Clock.now() }
+        Tunnel { session, listener, poll, port, to_host: config.to_host.clone(), to_port: config.to_port, command: config.command.clone(), key: config.key.clone(), channels: Vec.new_linear<Channel>(), quiet_since: std.sys.Clock.now() }
     } catch { e => fail io(e) }
 }
 
@@ -157,23 +165,53 @@ priv fn Tunnel.accept(mut t: Tunnel) needs { std.sys.Net } fails { Error } {
         if e.kind is .WouldBlock || e.is_interrupted() || (e.kind is .Other { code } && code == std.os.ECONNABORTED) { return }
         fail io(e)
     } }
-    let c = Channel { fd, id: t.next_id }
+    let asks = t.key is .Some(_)
+    t.channels.push_linear(Channel { fd, id: t.next_id, to_host: t.to_host.clone(), to_port: t.to_port, request: if asks { .Some(std.bytes.Bytes.new()) } else { .None } })
     t.next_id += 1
+    if !asks { t.ask_server(t.channels.len() - 1)? }
+}
+
+/// Reads what `connect_to` wants. Whoever asks in another way, or without the key, is sent away.
+priv fn Tunnel.hear_request(mut t: Tunnel, i: u64) needs { std.sys.Net } fails { Error } {
+    let .Some(request) = std.mem.replace(mut t.channels[i].request, .None) else { return }
+    let got = try { std.sys.Net.recv_upto(t.channels[i].fd, mut request, MAX_REQUEST - request.len())? } catch { e => {
+        if e.kind is .WouldBlock || e.is_interrupted() { t.channels[i].request = .Some(request); return }
+        0
+    } }
+    let text = std.text.from_utf8_lossy(request.view_of())
+    if got > 0 && !text.contains("\n") && text.len() < MAX_REQUEST { t.channels[i].request = .Some(request); return }
+    let words = text.split(" ")
+    // Nothing comes after the end of the line, because `connect_to` waits for an answer.
+    if got > 0 && words.len() == 3 && words[2].ends_with("\n") && t.key is .Some(key) && std.crypto.ct_eq(std.bytes.of_str(words[0]), std.bytes.of_str(key)) {
+        let port: Option<u64> = try std.text.parse_u64(words[2][0..words[2].len() - 1])
+        if port is .Some(n) && n > 0 && n < 65536 && words[1] != "" {
+            t.channels[i].to_host = words[1].clone()
+            t.channels[i].to_port = n.to_u16()
+            t.ask_server(i)?
+            return
+        }
+    }
+    t.channels[i].broken = true
+    t.channels[i].got_close = true
+}
+
+/// Asks the server to connect this channel.
+priv fn Tunnel.ask_server(mut t: Tunnel, i: u64) fails { Error } {
+    let (id, to_host, to_port) = (t.channels[i].id, t.channels[i].to_host.clone(), t.channels[i].to_port)
     let ask = std.bytes.Bytes.new()
     ask.push_byte(OPEN)
-    let to_socket = t.to_host.starts_with("/")
+    let to_socket = to_host.starts_with("/")
     push_text(mut ask, if t.command is .Some(_) { "session" } else if to_socket { "direct-streamlocal@openssh.com" } else { "direct-tcpip" })
-    ask.push_u32_be(c.id)
+    ask.push_u32_be(id)
     ask.push_u32_be(WINDOW.to_u32())
     ask.push_u32_be(MAX_DATA.to_u32())
     if t.command is .None {
-        push_text(mut ask, t.to_host)
-        if !to_socket { ask.push_u32_be(t.to_port.to_u32()) }
+        push_text(mut ask, to_host)
+        if !to_socket { ask.push_u32_be(to_port.to_u32()) }
         // OpenSSH ignores who asks for a socket.
         push_text(mut ask, if to_socket { "" } else { "127.0.0.1" })
         ask.push_u32_be(0)
     }
-    t.channels.push_linear(move c)
     t.session.packets.push(ask.view_of())?
 }
 
@@ -189,7 +227,7 @@ priv fn Tunnel.watch(mut t: Tunnel) needs { std.sys.Poll } fails { Error } {
         let room = t.session.packets.out.len() < MAX_WAITING
         for i in 0..t.channels.len() {
             let want = std.sys.Interest.empty()
-            if room && t.channels[i].may_read() { want = want.with(.Readable) }
+            if t.channels[i].request is .Some(_) || room && t.channels[i].may_read() { want = want.with(.Readable) }
             if !t.channels[i].waiting.is_empty() { want = want.with(.Writable) }
             if want == t.channels[i].interest { continue }
             let token = std.sys.Token { raw: FIRST + t.channels[i].id.to_u64() }
@@ -207,6 +245,7 @@ priv fn Channel.may_read(c: Channel) -> bool { c.peer is .Some(_) && c.can_send 
 priv fn Tunnel.move_data(mut t: Tunnel) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let i: u64 = 0
     while i < t.channels.len() {
+        t.hear_request(i)?
         t.channels[i].write_local(mut t.session.packets)?
         t.channels[i].read_local(mut t.session.packets)?
         t.channels[i].finish(mut t.session.packets)?
@@ -310,9 +349,12 @@ priv fn Tunnel.receive(mut t: Tunnel, move message: Vec<u8>) fails { Error } {
             if kind == OPEN_FAILURE {
                 let _ = r.number()?
                 let reason = plain(r.text()?)
-                t.refused = .Some(if t.command is .Some(_) { "The SSH server does not run commands: ${reason}" } else { "The SSH server could not connect to ${t.to_host}${if t.to_host.starts_with("/") { "" } else { ":${t.to_port}" }}: ${reason}" })
+                let (to_host, to_port) = (t.channels[at].to_host.clone(), t.channels[at].to_port)
+                t.refused = .Some(if t.command is .Some(_) { "The SSH server does not run commands: ${reason}" } else { "The SSH server could not connect to ${to_host}${if to_host.starts_with("/") { "" } else { ":${to_port}" }}: ${reason}" })
             }
             if t.channels[at].receive(kind, mut r, mut t.session.packets)? is .Some(said) { t.refused = .Some(said) }
+            // This is what `connect_to` waits for.
+            if kind == OPEN_CONFIRM && t.key is .Some(_) { t.channels[at].waiting.push_byte('+') }
             if kind == OPEN_CONFIRM && t.command is .Some(command) && t.channels[at].peer is .Some(peer) {
                 let ask = to_channel(CHANNEL_REQUEST, peer)
                 push_text(mut ask, "exec")
@@ -381,3 +423,34 @@ pub fn with<T: std.Portable>(config: Config, work: |u16| -> T) -> Finished<T>
 
 /// What the work returned, and what went wrong with the tunnel meanwhile, if anything did.
 pub struct Finished<T> { pub value: T, pub problem: Option<str> }
+
+/// Connects to `host` and `port`, as the SSH server calls them, through the tunnel at `tunnel` on this computer, which was
+/// opened with this `Config.key`. A tunnel can lead to any number of servers in this way.
+pub fn connect_to(tunnel: u16, key: str, host: str, port: u16, timeout_ms: u64) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    if host == "" || host.contains(" ") || host.contains("\n") || host.len() > 255 { fail Error.Config("This is not the name of a server: ${host}") }
+    let until = std.sys.Clock.now() + timeout_ms * 1000000
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001), tunnel), .None)?
+        errdefer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true)?
+        let poll = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poll) ?? () }
+        std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Net.send(fd, std.bytes.of_str("${key} ${host} ${port}\n"))?
+        let answer = std.bytes.Bytes.new()
+        loop {
+            let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(fd, mut answer, 1)?) } catch { e => if e.kind is .WouldBlock || e.is_interrupted() { .None } else { fail e } }
+            if got == .Some(0) { fail Error.Io("The SSH server could not connect to ${host}:${port}.") }
+            if got is .Some(_) { break }
+            let now = std.sys.Clock.now()
+            if now >= until { fail Error.Io("${host}:${port} did not answer in time.") }
+            let events: Vec<std.sys.PollEvent> = []
+            try { let _ = std.sys.Poll.wait(mut poll, mut events, .Some(until - now))? } catch { e => if !e.is_interrupted() { fail e } }
+        }
+        std.sys.Net.set_nonblocking(fd, false)?
+        fd
+    } catch {
+        std.sys.IoError { kind, .. } => fail Error.Io("The connection to the tunnel failed: ${kind}")
+        e => fail e
+    }
+}

@@ -2,7 +2,7 @@
 namespace sshtunnel
 
 @derive(Copy, Eq, Show)
-priv enum Lie { Nothing, WrongSignature, ZeroPoint, WrongGuess, Silent, NotSsh, TooOld, Disconnects, NewKeyLater, SendsTooMuch, Vanishes, SaysGoodbyeFirst, ReadsLate }
+priv enum Lie { Nothing, WrongSignature, ZeroPoint, WrongGuess, Silent, NotSsh, TooOld, Disconnects, NewKeyLater, SendsTooMuch, Vanishes, SaysGoodbyeFirst, ReadsLate, KnowsOne }
 
 /// Answers one client like a server would, except for `lie`.
 priv fn play(move fd: std.os.Fd, lie: Lie) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error, std.sys.IoError } {
@@ -33,7 +33,7 @@ priv fn play(move fd: std.os.Fd, lie: Lie) needs { std.sys.Net, std.sys.Poll, st
         s.packets.push([SERVICE_ACCEPT])?
         let _ = s.read()?
         s.packets.push([AUTH_SUCCESS])?
-        if lie == .SendsTooMuch || lie == .SaysGoodbyeFirst || lie == .ReadsLate { s.play_connection(lie)? }
+        if lie == .SendsTooMuch || lie == .SaysGoodbyeFirst || lie == .ReadsLate || lie == .KnowsOne { s.play_connection(lie)? }
         if lie == .Vanishes { s.flush()?; std.sys.Clock.sleep(std.time.millis(2000)) }
     }
     // Stays until the client leaves.
@@ -78,6 +78,7 @@ const LARGE: u64 = 16777216
 
 /// Accepts one connection through the tunnel.
 priv fn Session.play_connection(mut s: Session, lie: Lie) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if lie == .KnowsOne { return s.play_two()? }
     let _ = s.expect(OPEN)?
     let yes = to_channel(OPEN_CONFIRM, 0)
     for n in [5u32, LARGE.to_u32(), MAX_DATA.to_u32()] { yes.push_u32_be(n) }
@@ -115,6 +116,25 @@ priv fn Session.play_connection(mut s: Session, lie: Lie) needs { std.sys.Net, s
     if r.text()? != "late" { return }
     s.packets.push(to_channel(CLOSE, 0).view_of())?
     let _ = s.expect(CLOSE)?
+}
+
+/// Reaches the server `a:1`, which says hi, and no other one.
+priv fn Session.play_two(mut s: Session) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    for _ in 0..2 {
+        // The client says goodbye to the first one in between.
+        let message = s.read()?
+        while message[0] != OPEN { message = s.read()? }
+        let r = Reader { data: message, at: 1 }
+        let kind = r.text()?
+        let id = r.number()?
+        let _ = r.number()?
+        let _ = r.number()?
+        let good = kind == "direct-tcpip" && r.text()? == "a" && r.number()? == 1
+        let answer = to_channel(if good { OPEN_CONFIRM } else { OPEN_FAILURE }, id)
+        if good { for n in [5u32, 100, 100] { answer.push_u32_be(n) } } else { answer.push_u32_be(2); push_text(mut answer, "refused"); push_text(mut answer, "") }
+        s.packets.push(answer.view_of())?
+        if good { let hi = to_channel(DATA, id); push_text(mut hi, "hi"); s.packets.push(hi.view_of())? }
+    }
 }
 
 /// Calls `client` with the settings for a fake server that lies like this.
@@ -243,5 +263,34 @@ test "a server that sends too much or vanishes ends the tunnel" {
         assert flooded == .Some("The server sent more than it may.")
         let vanished = against(.Vanishes) { config => listen_through(Config { timeout_ms: 200, ..config.clone() }) }?
         assert vanished == .Some("The SSH server stopped answering.")
+    }
+}
+
+const KEY: str = "0123456789abcdef0123"
+
+/// What comes first from a server that `connect_to` reaches, or why it does not.
+priv fn greeting(tunnel: u16, key: str, host: str, port: u16) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        let fd = connect_to(tunnel, key, host, port, 900)?
+        defer std.sys.Net.close_quiet(move fd)
+        let got = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv_upto(fd, mut got, 100) ?? 0
+        std.text.from_utf8_lossy(got.view_of())
+    } catch { e => e.message() }
+}
+
+priv fn greetings(config: Config) -> (Vec<str>, Option<str>)
+    needs { std.sys.Net, std.sys.Unix, std.sys.Dns, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let done = try with(config) { port => [greeting(port, "wrong", "a", 1), greeting(port, KEY, "a b", 1), greeting(port, KEY, "a", 1), greeting(port, KEY, "b", 2)] }
+    match done { .Ok(f) => (f.value.to_vec(), f.problem.clone()), .Err(e) => ([], .Some(e.message())) }
+}
+
+test "a tunnel with a key leads to every server that is asked for" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (said, problem) = against(.KnowsOne) { config => greetings(Config { key: .Some(KEY), ..config.clone() }) }?
+        // The first two never get to the server.
+        assert said == ["The SSH server could not connect to a:1.", "This is not the name of a server: a b", "hi", "The SSH server could not connect to b:2."]
+        assert problem == .Some("The SSH server could not connect to b:2: refused")
+        assert greetings(Config { host: "x", user: "", to_host: "", to_port: 0, key: .Some("short") }).1 is .Some(why) && why.contains("16 bytes")
     }
 }
