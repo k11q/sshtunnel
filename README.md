@@ -15,7 +15,7 @@ Add this to `package.blood`, then run `blood pkg lock`.
 
 ```blood
 deps: [
-    Dep { name: "sshtunnel", source: .Git { url: "https://github.com/k11q/sshtunnel.git", tag: "v0.6.0" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] }
+    Dep { name: "sshtunnel", source: .Git { url: "https://github.com/k11q/sshtunnel.git", tag: "v0.7.0" }, caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler] }
 ]
 ```
 
